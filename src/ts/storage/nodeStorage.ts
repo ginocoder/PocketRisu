@@ -537,6 +537,9 @@ export class NodeStorage{
         const headers = new Headers(init.headers)
         headers.set('risu-auth', await this.createAuth())
         headers.set('x-session-id', NodeStorage.sessionId)
+        if (this._stateCursor) {
+            try { headers.set('x-state-epoch', JSON.parse(this._stateCursor).epoch) } catch {}
+        }
         if (isUserActive()) headers.set('x-user-active', '1')
 
         const response = await this.fetchFn(input, {
@@ -656,7 +659,6 @@ export class NodeStorage{
 
         if (key === 'database/database.bin') this._stateCursor = da.headers.get('x-state-cursor')
         // Capture ETag for database.bin
-        if (key === 'database/database.bin') this._stateCursor = da.headers.get('x-state-cursor')
         const etag = da.headers.get('x-db-etag')
         if (etag) {
             this._lastDbEtag = etag

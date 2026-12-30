@@ -11,6 +11,9 @@ overrides:
   ip-address: 10.7.4
 
 patchedDependencies:
+  '@mlc-ai/web-tokenizers@0.1.6':
+    hash: a50e11f6fc8f026c9c17440cd5c28fa24c82d8c9d0ad85bccd89a6efb181a4b6
+    path: patches/@mlc-ai__web-tokenizers@0.1.6.patch
   '@protontech/crypto@2.2.0':
     hash: 618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c
     path: patches/@protontech__crypto@2.2.0.patch
@@ -48,7 +51,7 @@ importers:
         version: 0.2.80
       '@mlc-ai/web-tokenizers':
         specifier: ^0.1.6
-        version: 0.1.6
+        version: 0.1.6(patch_hash=a50e11f6fc8f026c9c17440cd5c28fa24c82d8c9d0ad85bccd89a6efb181a4b6)
       '@protontech/crypto':
         specifier: 2.2.0
         version: 2.2.0(patch_hash=618e06298d530afbd6f519eaad7d2cd99832f6d08f327eedf69f233727b7899c)(@types/node@22.19.3)(typescript@5.9.3)
@@ -3575,7 +3578,7 @@ snapshots:
     dependencies:
       loglevel: 1.9.2
 
-  '@mlc-ai/web-tokenizers@0.1.6': {}
+  '@mlc-ai/web-tokenizers@0.1.6(patch_hash=a50e11f6fc8f026c9c17440cd5c28fa24c82d8c9d0ad85bccd89a6efb181a4b6)': {}
 
   '@msgpackr-extract/msgpackr-extract-darwin-arm64@3.0.3':
     optional: true

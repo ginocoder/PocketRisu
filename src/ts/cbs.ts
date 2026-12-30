@@ -3,8 +3,6 @@ import type { CbsConditions } from './parser/parser.svelte';
 import type { RisuModule } from './process/modules';
 import type { LLMModel } from './model/modellist';
 import { LLMFlags, LLMFormat } from './model/types';
-import { get } from 'svelte/store';
-import { CurrentTriggerIdStore } from './stores.svelte';
 import { getCachedFullAssetManifest } from './storage/assetManifestCache';
 
 export const defaultCBSRegisterArg: CBSRegisterArg = {
@@ -78,6 +76,9 @@ export type RegisterCallback = (str: string, matcherArg: matcherArg, args:string
 } | string | null
 
 export type CBSRegisterArg = {
+    getCurrentTriggerId?: () => string | null;
+    viewport?: () => { width: number; height: number };
+    random?: () => number;
     registerFunction: (arg:{
         name: string,
         callback: RegisterCallback|'doc_only',
@@ -115,6 +116,7 @@ export type CBSRegisterArg = {
 }
 
 export function registerCBS(arg:CBSRegisterArg) {
+    const random = arg.random ?? Math.random;
     const { 
         registerFunction, 
         getDatabase, 
@@ -183,7 +185,7 @@ export function registerCBS(arg:CBSRegisterArg) {
     registerFunction({
         name: 'trigger_id',
         callback: (str, matcherArg, args, vars) => {
-            const currentTriggerId = get(CurrentTriggerIdStore)
+            const currentTriggerId = arg.getCurrentTriggerId?.()
             return currentTriggerId ?? 'null'
         },
         alias: ['triggerid'],
@@ -1359,7 +1361,7 @@ export function registerCBS(arg:CBSRegisterArg) {
     registerFunction({
         name: 'screenwidth',
         callback: (str, matcherArg, args, vars) => {
-            return window.innerWidth.toString()
+            return String(arg.viewport?.().width ?? 0)
         },
         alias: ['screen_width'],
         description: 'Returns the current screen/viewport width in pixels as a string. Updates dynamically with window resizing. Useful for responsive layouts.\n\nUsage:: {{screenwidth}}',
@@ -1368,7 +1370,7 @@ export function registerCBS(arg:CBSRegisterArg) {
     registerFunction({
         name: 'screenheight',
         callback: (str, matcherArg, args, vars) => {
-            return window.innerHeight.toString()
+            return String(arg.viewport?.().height ?? 0)
         },
         alias: ['screen_height'],
         description: 'Returns the current screen/viewport height in pixels as a string. Updates dynamically with window resizing. Useful for responsive layouts.\n\nUsage:: {{screenheight}}',
@@ -1812,7 +1814,7 @@ export function registerCBS(arg:CBSRegisterArg) {
             if(isNaN(min) || isNaN(max)){
                 return 'NaN'
             }
-            return (Math.floor(Math.random() * (max - min + 1)) + min).toString()
+            return (Math.floor(random() * (max - min + 1)) + min).toString()
         },
         alias: [],
         description: 'Generates a random integer between min and max values (inclusive). Returns "NaN" if arguments are not valid numbers.\n\nUsage:: {{randint::1::10}} → random number 1-10',
@@ -1829,7 +1831,7 @@ export function registerCBS(arg:CBSRegisterArg) {
             }
             let total = 0
             for(let i = 0; i < num; i++){
-                total += Math.floor(Math.random() * sides) + 1
+                total += Math.floor(random() * sides) + 1
             }
             return total.toString()
         },
@@ -2019,7 +2021,7 @@ export function registerCBS(arg:CBSRegisterArg) {
     registerFunction({
         name: 'random',
         callback: (str, matcherArg, args, vars) => {
-            return randomPickImpl(str, matcherArg, args, Math.random())
+            return randomPickImpl(str, matcherArg, args, random())
         },
         alias: [],
         description: 'Returns a random number between 0 and 1 if no arguments. With one argument, returns a random element from the provided array or string split by commas/colons. With multiple arguments, returns a random argument.\n\nUsage:: {{random}} or {{random::a,b,c}} → "b"',
@@ -2060,7 +2062,7 @@ export function registerCBS(arg:CBSRegisterArg) {
             }
             let total = 0
             for(let i = 0; i < num; i++){
-                total += Math.floor(Math.random() * sides) + 1
+                total += Math.floor(random() * sides) + 1
             }
             return total.toString()
         },

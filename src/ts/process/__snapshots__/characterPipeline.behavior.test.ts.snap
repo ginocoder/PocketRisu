@@ -1,0 +1,121 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`normal character pipeline baseline with synthetic data > preserves card, examples, prompt order and output regex in an ordinary reply 1`] = `
+[
+  {
+    "currentCharId": "character",
+    "formated": [
+      {
+        "content": "Preserve Rin and their informal texting style.",
+        "role": "system",
+      },
+      {
+        "content": "Rin has dry humor and builds Minecraft houses.",
+        "role": "system",
+      },
+      {
+        "content": "[Start a new chat]",
+        "memo": "NewChatExample",
+        "name": undefined,
+        "removable": true,
+        "role": "system",
+      },
+      {
+        "content": "hey",
+        "memo": undefined,
+        "name": "example_user",
+        "removable": true,
+        "role": "user",
+      },
+      {
+        "content": "hey nerd",
+        "memo": undefined,
+        "name": "example_assistant",
+        "removable": true,
+        "role": "assistant",
+      },
+      {
+        "content": "[Start a new chat]",
+        "memo": "NewChat",
+        "removable": true,
+        "role": "system",
+      },
+      {
+        "attr": [],
+        "content": "My exam is tomorrow.",
+        "memo": "m0",
+        "removable": true,
+        "role": "user",
+        "thoughts": [],
+      },
+      {
+        "attr": [],
+        "content": "at nine, right?",
+        "memo": "m1",
+        "removable": true,
+        "role": "assistant",
+        "thoughts": [],
+      },
+      {
+        "attr": [],
+        "content": "yeah",
+        "memo": "m2",
+        "role": "user",
+        "thoughts": [],
+      },
+      {
+        "content": "Keep short DMs.",
+        "role": "system",
+      },
+    ],
+    "mode": "model",
+    "useStreaming": true,
+  },
+]
+`;
+
+exports[`normal character pipeline baseline with synthetic data > uses active Hypa V3 memory in the same request and keeps stored metadata 1`] = `
+[
+  {
+    "currentCharId": "character",
+    "formated": [
+      {
+        "content": "Preserve Rin and their informal texting style.",
+        "role": "system",
+      },
+      {
+        "content": "Rin has dry humor and builds Minecraft houses.",
+        "role": "system",
+      },
+      {
+        "content": "<Previous Conversation><Past Events Summary>
+Alex has an exam at nine.
+</Past Events Summary></Previous Conversation>",
+        "memo": "supaMemory",
+        "role": "system",
+      },
+      {
+        "attr": [],
+        "content": "at nine, right?",
+        "memo": "m1",
+        "removable": true,
+        "role": "assistant",
+        "thoughts": [],
+      },
+      {
+        "attr": [],
+        "content": "yeah",
+        "memo": "m2",
+        "role": "user",
+        "thoughts": [],
+      },
+      {
+        "content": "Keep short DMs.",
+        "role": "system",
+      },
+    ],
+    "mode": "model",
+    "useStreaming": true,
+  },
+]
+`;

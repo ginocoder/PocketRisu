@@ -1,3 +1,4 @@
+import { resolveModelInfo } from './modelInfoCore';
 import { getDatabase } from "../storage/database.svelte"
 import {
     LLMFlags,
@@ -677,101 +678,8 @@ export async function registerModelDynamic(){
 //testing purpose only, not used in production
 globalThis.registerModelDynamic = registerModelDynamic
 
-export function getModelInfo(id?: string | null): LLMModel{
-
-    const db = getDatabase()
-    if(!id){
-        return {
-            id: '',
-            name: 'Unknown',
-            shortName: 'Unknown',
-            fullName: 'Unknown',
-            internalID: '',
-            provider: LLMProvider.AsIs,
-            format: LLMFormat.OpenAICompatible,
-            flags: [],
-            parameters: OpenAIParameters,
-            tokenizer: LLMTokenizer.Unknown
-        }
-    }
-    const found:LLMModel = safeStructuredClone(LLMModels.find(model => model.id === id))
-    
-    if(found){
-        if(db.enableCustomFlags){
-            found.flags = db.customFlags
-        }
-
-        return found
-    }
-
-    if(id.startsWith('hf:::')){
-        const withoutPrefix = id.replace('hf:::', '')
-        return {
-            id,
-            name: withoutPrefix,
-            shortName: withoutPrefix,
-            fullName: withoutPrefix,
-            internalID: withoutPrefix,
-            provider: LLMProvider.WebLLM,
-            format: LLMFormat.WebLLM,
-            flags: [],
-            parameters: OpenAIParameters,
-            tokenizer: LLMTokenizer.Local
-        }
-    }
-    if(id.startsWith('horde:::')){
-        const withoutPrefix = id.replace('horde:::', '')
-        return {
-            id,
-            name: withoutPrefix,
-            shortName: withoutPrefix,
-            fullName: withoutPrefix,
-            internalID: withoutPrefix,
-            provider: LLMProvider.Horde,
-            format: LLMFormat.Horde,
-            flags: [],
-            parameters: OpenAIParameters,
-            tokenizer: LLMTokenizer.Unknown
-        }
-    }
-    if(id.startsWith('xcustom:::')){
-        const customModels = db?.customModels || []
-        const found = customModels.find((model) => model.id === id)
-        if(found){
-            return {
-                id: found.id,
-                name: found.name,
-                shortName: found.name,
-                fullName: found.name,
-                internalID: found.internalId,
-                provider: LLMProvider.AsIs,
-                format: found.format,
-                flags: found.flags,
-                parameters: ['temperature', 'top_p', 'frequency_penalty', 'presence_penalty', 'repetition_penalty', 'min_p', 'top_a', 'top_k', 'thinking_tokens'],
-                tokenizer: found.tokenizer
-            }
-        }
-    }
-
-    if(id.startsWith('pluginmodel:::')){
-        const pluginModel = customV3ProviderMetaStore.find(model => model.id === id)
-        if(pluginModel){
-            return pluginModel
-        }
-    }
-
-    return {
-        id,
-        name: id,
-        shortName: id,
-        fullName: id,
-        internalID: id,
-        provider: LLMProvider.AsIs,
-        format: LLMFormat.OpenAICompatible,
-        flags: [],
-        parameters: OpenAIParameters,
-        tokenizer: LLMTokenizer.Unknown
-    }
+export function getModelInfo(id?: string | null): LLMModel {
+    return resolveModelInfo(id, getDatabase(), LLMModels, customV3ProviderMetaStore, value => safeStructuredClone(value));
 }
 
 interface GetModelListGroup {

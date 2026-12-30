@@ -1,3 +1,4 @@
+import { prepareClassicRequest } from './classicPreparationCore';
 import { Ollama } from 'ollama/dist/browser.mjs';
 import { language } from "../../../lang";
 import { globalFetch, fetchNative } from "../../globalApi.svelte";
@@ -50,7 +51,7 @@ export type ToolCall = {
     arguments: string;
 }
 
-interface requestDataArgument{
+export interface requestDataArgument{
     formated: OpenAIChat[]
     bias: {[key:number]:number}
     biasString?: [string,number][]
@@ -140,257 +141,21 @@ export type requestDataResponse = {
 
 export interface StreamResponseChunk{[key:string]:string}
 
-export async function requestChatData(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
-    const db = getDatabase()
-    const fallBackModels:string[] = safeStructuredClone(db?.fallbackModels?.[model] ?? [])
-    const tools = arg.tools ?? (await getTools())
-    fallBackModels.push('')
-    let da:requestDataResponse
-
-    if(arg.escape){
-        arg.useStreaming = false
-        console.warn('Escape is enabled, disabling streaming')
-    }
-
-    const originalFormated = safeStructuredClone(arg.formated).map(m => {
-        m.content = risuUnescape(m.content)
-        return m
-    })
-
-    for(let fallbackIndex=0;fallbackIndex<fallBackModels.length;fallbackIndex++){
-        let trys = 0
-        arg.formated = safeStructuredClone(originalFormated)
-
-        if(fallbackIndex !== 0 && !fallBackModels[fallbackIndex]){
-            continue
-        }
-
-        while(true){
-            
-            if(abortSignal?.aborted){
-                return {
-                    type: 'fail',
-                    result: 'Aborted'
-                }
-            }
-    
-            if(pluginV2.replacerbeforeRequest.size > 0){
-                for(const replacer of pluginV2.replacerbeforeRequest){
-                    arg.formated = await replacer(arg.formated, model)
-                }
-            }
-            
-            try{
-                const currentChar = getCurrentCharacter()
-                if(currentChar){
-                    const perf = performance.now()
-                    const d = await runTrigger(currentChar, 'request', {
-                        chat: getCurrentChat(),
-                        displayMode: true,
-                        displayData: JSON.stringify(arg.formated)
-                    })
-        
-                    const got = JSON.parse(d.displayData)
-                    if(!got || !Array.isArray(got)){
-                        throw new Error('Invalid return')
-                    }
-                    arg.formated = got
-                    console.log('Trigger time', performance.now() - perf)
-                }
-            }
-            catch(e){
-                console.error(e)
-            }
-            
-    
-            da = await requestChatDataMain({
-                ...arg,
-                staticModel: fallBackModels[fallbackIndex],
-                tools: tools,
-            }, model, abortSignal)
-
-            // A ModelPreset response that already executed tools must be returned
-            // as-is and NEVER re-run: the side effects (possibly writes) are done.
-            // This guard runs BEFORE the abort check and the success-path retries
-            // (banned charset / blank fallback) — otherwise a follow-up abort or a
-            // ban/blank hit would discard the result and the outer loop would
-            // replay the prompt, double-executing tools. after-replacers still run
-            // (transform only), but in a try/catch so a throwing plugin can't lose
-            // the side-effect record either.
-            if(da.type === 'success' && da.toolExecuted){
-                if(arg.escape) da.result = risuEscape(da.result)
-                for(const replacer of pluginV2.replacerafterRequest){
-                    try { da.result = await replacer(da.result, model) }
-                    catch(e){ console.error('[ModelPreset] after-replacer failed', e) }
-                }
-                return {
-                    ...da,
-                    model: fallBackModels[fallbackIndex] || da.model
-                }
-            }
-
-            if(abortSignal?.aborted){
-                return {
-                    type: 'fail',
-                    result: 'Aborted'
-                }
-            }
-
-            if(da.type === 'success' && arg.escape){
-                da.result = risuEscape(da.result)
-            }
-
-            if(da.type === 'success' && pluginV2.replacerafterRequest.size > 0){
-                for(const replacer of pluginV2.replacerafterRequest){
-                    da.result = await replacer(da.result, model)
-                }
-            }
-
-            if(da.type === 'success' && db.banCharacterset?.length > 0){
-                let failed = false
-                for(const set of db.banCharacterset){
-                    console.log(set)
-                    const checkRegex = new RegExp(`\\p{Script=${set}}`, 'gu')
-    
-                    if(checkRegex.test(da.result)){
-                        trys += 1
-                        failed = true
-                        break
-                    }
-                }
-    
-                if(failed){
-                    continue
-                }
-            }
-    
-            if(da.type === 'success' && fallbackIndex !== fallBackModels.length-1 && db.fallbackWhenBlankResponse){
-                if(da.result.trim() === ''){
-                    break
-                }
-            }
-    
-            if(da.type !== 'fail' || da.noRetry){
-                return {
-                    ...da,
-                    // fallBackModels[fallbackIndex] is '' for the primary (non-fallback)
-                    // attempt; keep the dispatcher's own model label (e.g. a ModelPreset
-                    // name) instead of clobbering it with the empty sentinel.
-                    model: fallBackModels[fallbackIndex] || da.model
-                }
-            }
-    
-            if(da.failByServerError){
-                await sleep(1000)
-                if(db.antiServerOverloads){
-                    trys -= 0.5 // reduce trys by 0.5, so that it will retry twice as much
-                }
-            }
-            
-            trys += 1
-            if(trys > db.requestRetrys){
-                const isPluginModel = da.model === 'custom' || da.model?.startsWith('pluginmodel:::')
-                if(fallbackIndex === fallBackModels.length-1 || isPluginModel){
-                    return da
-                }
-                break
-            }
-        }   
-    }
-
-
-    return da ?? {
-        type: 'fail',
-        result: "All models failed"
-    }
-}
-
-export function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
-
-    const flags = Array.isArray(modelInfo) ? modelInfo : modelInfo.flags
-    
-    const db = getDatabase()
-    let systemPrompt:OpenAIChat|null = null
-
-    if(!flags.includes(LLMFlags.hasFullSystemPrompt)){
-        if(flags.includes(LLMFlags.hasFirstSystemPrompt)){
-            while(formated.length > 0 && formated[0].role === 'system'){
-                if(systemPrompt){
-                    systemPrompt.content += '\n\n' + formated[0].content
-                }
-                else{
-                    systemPrompt = formated[0]
-                }
-                formated = formated.slice(1)
-            }
-        }
-
-        for(let i=0;i<formated.length;i++){
-            if(formated[i].role === 'system'){
-                formated[i].content = db.systemContentReplacement ? db.systemContentReplacement.replace('{{slot}}', formated[i].content) : `system: ${formated[i].content}`
-                formated[i].role = db.systemRoleReplacement || 'user'
-            }
-        }
-    }
-    
-    if(flags.includes(LLMFlags.requiresAlternateRole)){
-        let newFormated:OpenAIChat[] = []
-        for(let i=0;i<formated.length;i++){
-            const m = formated[i]
-            if(newFormated.length === 0){
-                newFormated.push(m)
-                continue
-            }
-
-            if(newFormated[newFormated.length-1].role === m.role){
-            
-                newFormated[newFormated.length-1].content += '\n' + m.content
-
-                if(m.multimodals){
-                    if(!newFormated[newFormated.length-1].multimodals){
-                        newFormated[newFormated.length-1].multimodals = []
-                    }
-                    newFormated[newFormated.length-1].multimodals.push(...m.multimodals)
-                }
-
-                if(m.thoughts){
-                    if(!newFormated[newFormated.length-1].thoughts){
-                        newFormated[newFormated.length-1].thoughts = []
-                    }
-                    newFormated[newFormated.length-1].thoughts.push(...m.thoughts)
-                }
-
-                if(m.cachePoint){
-                    if(!newFormated[newFormated.length-1].cachePoint){
-                        newFormated[newFormated.length-1].cachePoint = true
-                    }
-                }
-
-                continue
-            }
-            else{
-                newFormated.push(m)
-            }
-        }
-        formated = newFormated
-    }
-
-    if(flags.includes(LLMFlags.mustStartWithUserInput)){
-        if(formated.length === 0 || formated[0].role !== 'user'){
-            formated.unshift({
-                role: 'user',
-                content: ' '
-            })
-        }
-    }
-
-    if(systemPrompt){
-        formated.unshift(systemPrompt)
-    }
-
-    return formated
-}
-
+import { createCharacterRequests } from './characterRequestCore';
+const characterRequests = createCharacterRequests({
+    get getDatabase() { return getDatabase; },
+    get getCurrentChat() { return getCurrentChat; },
+    get getCurrentCharacter() { return getCurrentCharacter; },
+    get getTools() { return getTools; },
+    get pluginV2() { return pluginV2; },
+    get risuEscape() { return risuEscape; },
+    get risuUnescape() { return risuUnescape; },
+    get runTrigger() { return runTrigger; },
+    get sleep() { return sleep; },
+    get requestChatDataMain() { return requestChatDataMain; },
+    clone: value => safeStructuredClone(value), log: (...args) => console.log(...args), warn: (...args) => console.warn(...args), reportError: (...args) => console.error(...args),
+});
+export const { requestChatData, reformater } = characterRequests;
 
 export async function requestChatDataMain(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
     const db = getDatabase()
@@ -421,39 +186,8 @@ export async function requestChatDataMain(arg:requestDataArgument, model:ModelMo
         classicModel = classicModelIdFor(binding, model, db)
     }
 
-    targ.aiModel = arg.staticModel ? arg.staticModel : (classicModel ?? db.aiModel)
-    targ.modelInfo = getModelInfo(targ.aiModel)
-
-    if(arg.blockPlugins && targ.modelInfo.id.startsWith('pluginmodel:::')){
-        return {
-            type: 'fail',
-            result: 'Plugin calls are blocked by the caller.'
-        }
-    }
-
-    targ.formated = safeStructuredClone(arg.formated)
-    targ.maxTokens = arg.maxTokens ??db.maxResponse
-    targ.temperature = arg.temperature ?? (db.temperature / 100)
-    targ.bias = arg.bias
-    targ.currentChar = arg.currentChar
-    targ.useStreaming = arg.forceStreaming ? true : db.useStreaming && arg.useStreaming
-    targ.continue = arg.continue ?? false
-    targ.biasString = arg.biasString ?? []
-    targ.multiGen = ((db.genTime > 1 && targ.aiModel.startsWith('gpt') && (!arg.continue)) && (!arg.noMultiGen))
-    targ.abortSignal = abortSignal
-    targ.mode = model
-    targ.extractJson = arg.extractJson ?? db.extractJson
-    if(targ.aiModel === 'reverse_proxy'){
-        targ.modelInfo.internalID = db.customProxyRequestModel
-        targ.modelInfo.format = db.customAPIFormat
-        targ.customURL = db.forceReplaceUrl
-        targ.key = db.proxyKey
-    }
-    if(targ.aiModel.startsWith('xcustom:::')){
-        const found = db.customModels.find(m => m.id === targ.aiModel)
-        targ.customURL = found?.url
-        targ.key = found?.key
-    }
+    const preparedClassic = prepareClassicRequest(arg, model, abortSignal, classicModel, { db, getModelInfo, reformater, clone: value => safeStructuredClone(value) });
+    if ('type' in preparedClassic) return preparedClassic;
 
     const format = targ.modelInfo.format
 

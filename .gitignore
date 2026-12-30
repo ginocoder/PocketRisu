@@ -64,5 +64,8 @@ dist.zip
 Cargo.lock
 test/fixtures/
 
+# Reproducible shared server bundle; build before packaging.
+/server/node/headless-generated/
+
 *.pem
 *.key

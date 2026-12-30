@@ -38,12 +38,13 @@ vi.mock("./storage/persistentKv", () => ({
     writePersistentJson: async (key: string, value: unknown) => { persisted.set(key, value); },
 }));
 
-// The UMD bundle exports nothing when Node loads it as an ES module; it
-// attaches itself to globalThis.tokenizers instead, and needs a file URL
-// location to find its wasm binding.
+// The CommonJS metadata patch makes the original UMD exports available in
+// Node. Keep the legacy global fallback so this harness also diagnoses
+// unpatched upstream installations. The WASM binding needs a file URL.
 vi.mock("@mlc-ai/web-tokenizers", async (importOriginal) => {
     vi.stubGlobal("location", { href: "file:///" });
-    await importOriginal();
+    const actual = await importOriginal<{ Tokenizer?: unknown }>();
+    if (actual.Tokenizer) return actual;
     return (globalThis as unknown as { tokenizers: unknown }).tokenizers;
 });
 

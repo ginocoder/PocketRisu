@@ -1,0 +1,233 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`Hypa V3 preserved algorithm baseline > preserves memory and memo references with implementation classic 1`] = `
+{
+  "chats": [
+    {
+      "content": "<Past Events Summary>
+An exam is expected tomorrow.
+</Past Events Summary>",
+      "memo": "supaMemory",
+      "role": "system",
+    },
+    {
+      "content": "what time?",
+      "memo": "m1",
+      "role": "assistant",
+    },
+    {
+      "content": "nine",
+      "memo": "m2",
+      "role": "user",
+    },
+  ],
+  "currentTokens": 130,
+  "memory": {
+    "categories": [
+      {
+        "id": "events",
+        "name": "Events",
+      },
+    ],
+    "metrics": {
+      "lastImportantSummaries": [
+        0,
+      ],
+      "lastRandomSummaries": [],
+      "lastRecentSummaries": [],
+      "lastSimilarSummaries": [],
+    },
+    "summaries": [
+      {
+        "categoryId": "events",
+        "chatMemos": [
+          "m0",
+        ],
+        "isImportant": true,
+        "tags": [
+          "exam",
+        ],
+        "text": "An exam is expected tomorrow.",
+      },
+    ],
+  },
+}
+`;
+
+exports[`Hypa V3 preserved algorithm baseline > preserves memory and memo references with implementation experimental 1`] = `
+{
+  "chats": [
+    {
+      "content": "<Past Events Summary>
+An exam is expected tomorrow.
+</Past Events Summary>",
+      "memo": "supaMemory",
+      "role": "system",
+    },
+    {
+      "content": "what time?",
+      "memo": "m1",
+      "role": "assistant",
+    },
+    {
+      "content": "nine",
+      "memo": "m2",
+      "role": "user",
+    },
+  ],
+  "currentTokens": 130,
+  "memory": {
+    "categories": [
+      {
+        "id": "events",
+        "name": "Events",
+      },
+    ],
+    "metrics": {
+      "lastImportantSummaries": [
+        0,
+      ],
+      "lastRandomSummaries": [],
+      "lastRecentSummaries": [],
+      "lastSimilarSummaries": [],
+    },
+    "summaries": [
+      {
+        "categoryId": "events",
+        "chatMemos": [
+          "m0",
+        ],
+        "isImportant": true,
+        "tags": [
+          "exam",
+        ],
+        "text": "An exam is expected tomorrow.",
+      },
+    ],
+  },
+}
+`;
+
+exports[`Hypa V3 preserved algorithm baseline > summarizes an over-budget synthetic conversation with the 16K context and 1024 output reservation 1`] = `
+{
+  "chats": [
+    {
+      "content": "<Past Events Summary>
+Summary of the synthetic appointment.
+
+Summary of the synthetic appointment.
+</Past Events Summary>",
+      "memo": "supaMemory",
+      "role": "system",
+    },
+    {
+      "content": "synthetic turn 12 xx",
+      "memo": "m12",
+      "role": "user",
+    },
+    {
+      "content": "synthetic turn 13 xx",
+      "memo": "m13",
+      "role": "assistant",
+    },
+    {
+      "content": "synthetic turn 14 xx",
+      "memo": "m14",
+      "role": "user",
+    },
+    {
+      "content": "synthetic turn 15 xx",
+      "memo": "m15",
+      "role": "assistant",
+    },
+    {
+      "content": "synthetic turn 16 xx",
+      "memo": "m16",
+      "role": "user",
+    },
+    {
+      "content": "synthetic turn 17 xx",
+      "memo": "m17",
+      "role": "assistant",
+    },
+    {
+      "content": "synthetic turn 18 xx",
+      "memo": "m18",
+      "role": "user",
+    },
+    {
+      "content": "synthetic turn 19 xx",
+      "memo": "m19",
+      "role": "assistant",
+    },
+  ],
+  "error": undefined,
+  "memory": {
+    "metrics": {
+      "lastImportantSummaries": [],
+      "lastRandomSummaries": [],
+      "lastRecentSummaries": [
+        1,
+        0,
+      ],
+      "lastSimilarSummaries": [],
+    },
+    "summaries": [
+      {
+        "categoryId": undefined,
+        "chatMemos": [
+          "m0",
+          "m1",
+          "m2",
+          "m3",
+          "m4",
+          "m5",
+        ],
+        "isImportant": false,
+        "tags": [],
+        "text": "Summary of the synthetic appointment.",
+      },
+      {
+        "categoryId": undefined,
+        "chatMemos": [
+          "m6",
+          "m7",
+          "m8",
+          "m9",
+          "m10",
+          "m11",
+        ],
+        "isImportant": false,
+        "tags": [],
+        "text": "Summary of the synthetic appointment.",
+      },
+    ],
+  },
+  "summaryRequests": 2,
+  "tokens": 11492,
+}
+`;
+
+exports[`Hypa V3 preserved algorithm baseline > uses the existing summary request and removes thought blocks without changing stored memo links 1`] = `
+{
+  "requests": [
+    {
+      "bias": {},
+      "forceLocalNetwork": false,
+      "formated": [
+        {
+          "content": "user: synthetic image observation: a spruce house",
+          "role": "user",
+        },
+        {
+          "content": "[Summarize the ongoing role story, It must also remove redundancy and unnecessary text and content from the output.]",
+          "role": "system",
+        },
+      ],
+      "noMultiGen": true,
+      "useStreaming": false,
+    },
+  ],
+  "result": "Summary of the synthetic appointment.",
+}
+`;

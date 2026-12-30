@@ -9,7 +9,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build --sourcemap",
+    "build": "vite build --sourcemap && vite build --config vite.config.headless.ts",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "check:help": "node scripts/check-help-keys.mjs",
@@ -18,7 +18,8 @@
     "test:server": "vitest run --config vitest.config.server.ts",
     "runserver": "node server/node/server.cjs",
     "audit:migration": "node scripts/audit-migration.mjs",
-    "hono:build": "vite build --sourcemap && node server/hono/src/utils/postbuild.js"
+    "hono:build": "vite build --sourcemap && node server/hono/src/utils/postbuild.js",
+    "build:headless": "vite build --config vite.config.headless.ts"
   },
   "dependencies": {
     "@adobe/css-tools": "4.4.4",
@@ -136,7 +137,8 @@
       "protobufjs"
     ],
     "patchedDependencies": {
-      "@protontech/crypto@2.2.0": "patches/@protontech__crypto@2.2.0.patch"
+      "@protontech/crypto@2.2.0": "patches/@protontech__crypto@2.2.0.patch",
+      "@mlc-ai/web-tokenizers@0.1.6": "patches/@mlc-ai__web-tokenizers@0.1.6.patch"
     },
     "overrides": {
       "proxy-addr": "2.0.8",
