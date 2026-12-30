@@ -255,6 +255,17 @@
     </div>
 {:else}
     <div class="mb-4 [&>*:first-child]:border-t-0">
+    <SettingRowLayout item={field('adaptiveContext', 'Adaptive context for all chats')}>
+        {#snippet control()}
+            <ShSwitch checked={!!DBState.db.adaptiveContext} onCheckedChange={v => { DBState.db.adaptiveContext = v; void requestImmediateSave() }}/>
+        {/snippet}
+    </SettingRowLayout>
+    <p class="text-xs text-textcolor2">Protect examples and limit past dialogue and recalled memories. Turn off to use legacy assembly.</p>
+    <SettingRowLayout item={field('inspectContext', 'Show context in request diagnostics')}>
+        {#snippet control()}
+            <ShSwitch checked={!!DBState.db.inspectContext} onCheckedChange={v => { DBState.db.inspectContext = v; void requestImmediateSave() }}/>
+        {/snippet}
+    </SettingRowLayout>
     <SettingRowLayout item={field('default', language.memoryPresetDefault, 'memoryPresetDefault')}>
         {#snippet control()}
     <SelectInput className="w-48" size="sm" bind:value={DBState.db.memoryPresetId} onchange={() => save()}>

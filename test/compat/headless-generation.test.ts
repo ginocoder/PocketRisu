@@ -6,7 +6,7 @@ import { createClient } from './helpers/client'
 import { encodeBackup } from './helpers/encode'
 const utils = require('../../server/node/utils.cjs')
 
-it('generates with no browser, commits once, protects old clients, and survives a crash', async () => {
+it.each([false,true])('generates with no browser, commits once, protects old clients, and survives a crash (adaptive %s)', async adaptive => {
     let calls = 0; let wire: any
     const provider = createServer(async (req, res) => {
         let input = ''; for await (const part of req) input += part
@@ -23,6 +23,10 @@ it('generates with no browser, commits once, protects old clients, and survives 
         database.customModels[0].url = `http://127.0.0.1:${port}/v1/chat/completions`
         database.customModels[0].key = 'synthetic-key'
         database.requestRetrys = 0
+        database.adaptiveContext = adaptive
+        const history = Array.from({length:40},(_,i) => ({role:i%2?'char':'user', chatId:'past-'+i,
+            data:'prior exchange '+i,time:1794938000000+i*1000}))
+        database.characters[0].chats[0].message.unshift(...history)
         // A historical speaker may no longer be in active characters after deactivation.
         database.characters[0].chats[0].message.find((message:any)=>message.role==='char').saying='deactivated-other-character'
         const imported = await client.importBackup(encodeBackup([{ name: 'database.risudat', data: Buffer.from(utils.encodeRisuSaveLegacy(database)) }]))
@@ -48,13 +52,14 @@ it('generates with no browser, commits once, protects old clients, and survives 
         expect(job).toMatchObject({ state: 'committed', errorCode: null })
         expect(calls).toBe(1)
         expect(wire.model).toBe('deepseek-ai/DeepSeek-V3.2')
+        expect(JSON.stringify(wire.messages).includes('prior exchange 0')).toBe(!adaptive)
         expect(wire.max_tokens).toBe(1024)
         expect(wire.temperature).toBe(0.8)
         expect(JSON.stringify(wire.messages)).toContain('Rin has dry humor')
         expect(wire.messages.some((message: any) => message.content.includes('hey nerd'))).toBe(true)
         const result = await client.fetch(path, { headers: { 'x-chat-id': 'chat' } })
         const chat = await utils.decodeRisuSave(Buffer.from(await result.arrayBuffer()))
-        expect(chat.message).toHaveLength(4)
+        expect(chat.message).toHaveLength(4 + history.length)
         expect(chat.message.at(-1)).toMatchObject({ role: 'char', data: 'yeah, how did the exam go?' })
         expect(chat.message.at(-1).chatId).toBeTruthy()
         // An old full replacement must fail even without optional revision or session support.

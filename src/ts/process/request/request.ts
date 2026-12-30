@@ -53,6 +53,7 @@ export type ToolCall = {
 }
 
 export interface requestDataArgument{
+    foldFinalInstructions?: boolean
     formated: OpenAIChat[]
     bias: {[key:number]:number}
     biasString?: [string,number][]
@@ -142,7 +143,7 @@ export type requestDataResponse = {
 
 export interface StreamResponseChunk{[key:string]:string}
 
-import { createCharacterRequests } from './characterRequestCore';
+import { createCharacterRequests, providerRoleFlags } from './characterRequestCore';
 const characterRequests = createCharacterRequests({
     get getDatabase() { return getDatabase; },
     get getCurrentChat() { return getCurrentChat; },
@@ -193,7 +194,7 @@ export async function requestChatDataMain(arg:requestDataArgument, model:ModelMo
 
     const format = targ.modelInfo.format
 
-    targ.formated = reformater(targ.formated, targ.modelInfo)
+    targ.formated = reformater(targ.formated, targ.modelInfo, arg.foldFinalInstructions)
 
     switch(format){
         case LLMFormat.OpenAICompatible:
@@ -593,12 +594,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // system instruction — and gating on `kind` also defuses a stale foldSystemPrompt
     // left over from a profile swap (its UI toggle is hidden on the new kind). Sequence
     // shaping (alternate role / user-first) is adapter-agnostic and applies to all kinds.
-    const foldSystem = kind === 'openai-compatible' && preset.foldSystemPrompt === true
-    const presetFlags: LLMFlags[] = []
-    if (!foldSystem) presetFlags.push(LLMFlags.hasFullSystemPrompt)
-    else if (preset.keepFirstSystemPrompt) presetFlags.push(LLMFlags.hasFirstSystemPrompt)
-    if (preset.alternateRole) presetFlags.push(LLMFlags.requiresAlternateRole)
-    if (preset.startWithUserInput) presetFlags.push(LLMFlags.mustStartWithUserInput)
+    const presetFlags = providerRoleFlags(preset)
     // reformater mutates its input in place (requiresAlternateRole appends merged
     // content onto the first message of a run). The preset path returns before the
     // classic clone at ~405, and the retry loop (while(true)) only re-clones per

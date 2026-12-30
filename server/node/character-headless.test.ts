@@ -1,3 +1,4 @@
+import { LLMFlags } from '../../src/ts/model/types'
 import { describe, it, expect, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { createCharacterContext } from '../../src/ts/process/characterContext'
@@ -146,8 +147,12 @@ describe('full ordinary character pipeline with every browser closed', () => {
     })
 })
 
-it('uses the shared OpenAI request formatter with the configured DeepSeek wire model', async () => {
+it.each([false,true])('uses the shared OpenAI request formatter with the configured DeepSeek wire model (adaptive %s)', async adaptive => {
     const { options } = runtime(false, { request: undefined })
+    options.database.adaptiveContext = adaptive
+    options.database.inspectContext = true
+    let context: any
+    options.diagnose = (_:string, __:string, event:any) => { if (event.type === 'context') context = event.value }
     const calls: any[] = []
     options.database.useStreaming = false
     options.database.customModels[0].url = 'https://dialogue.invalid/v1/chat/completions'
@@ -162,8 +167,209 @@ it('uses the shared OpenAI request formatter with the configured DeepSeek wire m
     const result = await createHeadlessCharacter(options).generate()
     expect(result.messages[0].data).toBe('yeah, how did the exam go?')
     expect(calls).toHaveLength(1)
+    expect(calls[0].body.messages.map((m:any) => m.role)).toEqual(context.roles)
+    expect(JSON.stringify(calls[0].body)).not.toContain('adaptiveContext')
     expect(calls[0]).toMatchObject({ url: 'https://dialogue.invalid/v1/chat/completions', body: { model: 'deepseek-ai/DeepSeek-V3.2', max_tokens: 1024, temperature: 0.8, stream: false }, headers: { Authorization: 'Bearer synthetic-key' } })
     // Existing custom-model flags govern role formatting; no new character
     // prompt is introduced by the server adapter.
     expect(calls[0].body.messages.map((message: any) => message.content).join('\n')).toContain('Rin has dry humor')
+})
+
+describe('adaptive context', () => {
+    const scenario = (limit: number, adaptive: boolean) => {
+        const {options, requests} = runtime(true)
+        const db = options.database
+        Object.assign(db, { adaptiveContext: adaptive, inspectContext: true, maxContext: limit })
+        const char = db.characters[0], chat = char.chats[0]
+        // 400 archived events, 200 subsequent messages and one current question.
+        const time = options.now()
+        chat.message = Array.from({length:601}, (_,i) => ({
+            role: i % 2 ? 'char' : 'user', chatId: 'm'+i, time: time - (600-i)*60000,
+            data: i === 600 ? 'Remember which station we chose for the comet festival?' :
+                i === 17 ? 'Meet at Juniper station for the comet festival.' :
+                'At stop '+i+' we tried another local pastry and watched the boats come in from the bay.',
+        }))
+        chat.hypaV3Data.summaries = Array.from({length:400}, (_,i) => ({
+            chatMemos:['m'+i], isImportant:false,
+            text: i === 17 || i === 42 ? 'Meet at Juniper station for the comet festival.' :
+                'On day '+i+' they sampled pastries near the harbor and walked along the bay.',
+        }))
+        return {options, requests, chat}
+    }
+    it.each([12000,16000])('compares identical legacy/adaptive inputs at %i with DeepSeek WASM', async limit => {
+        const tokenizer = await require('./headless-tokenizer.cjs').loadDeepSeekTokenizer()
+        for (const adaptive of [false,true]) {
+            const {options, requests, chat} = scenario(limit, adaptive)
+            options.encode = async (text:string) => Array.from(tokenizer.encode(text))
+            let report: any
+            options.diagnose = (_:string, __:string, event:any) => { if (event.type === 'context') report = event.value }
+            const service = createHeadlessCharacter(options)
+            const start = performance.now()
+            const result = await service.generate()
+            const elapsed = performance.now() - start
+            const messages = requests[0].formated
+            const text = messages.map((m:any) => m.content).join('\n')
+            const hit = text.includes('Juniper')
+            expect(requests).toHaveLength(1)
+            expect(result.chat.message.slice(0,-1)).toEqual(chat.message)
+            expect(result.chat.hypaV3Data.summaries).toEqual(chat.hypaV3Data.summaries)
+            expect(text).toContain('Rin has dry humor')
+            expect(text).toContain(chat.message.at(-1).data)
+            expect(JSON.stringify(report)).not.toMatch(/Juniper|pastries|comet|hey nerd|Rin/)
+            expect(report.included + report.excluded).toBe(400)
+            if (adaptive) {
+                expect(report.input + report.reserve).toBeLessThanOrEqual(limit)
+                expect(report.included).toBe(1)
+                expect(text.match(/Juniper/g)).toHaveLength(1)
+                expect(text).toContain('hey nerd')
+                expect(report.range).toEqual([570,601])
+                expect(text).toContain('stop 599 ')
+                expect(text).not.toContain('stop 568 ')
+                expect(report.omitted.duplicate).toBe(1)
+            }
+            const assistant = messages.filter((m:any) => m.role === 'assistant' && !m.name).reduce((n:number,m:any) => n + tokenizer.encode(m.content).length + 3,0)
+            console.info('synthetic-context',JSON.stringify({limit,mode:report.mode,input:report.input,
+                components:report.components,assistant,range:report.range,records:report.included,hit,ms:Math.round(elapsed)}))
+        }
+    })
+    it.each([true,false])('keeps original records and tags including filtered orphans (experimental %s)', async experimental => {
+        const { options, requests, chat } = scenario(12000,true)
+        options.database.memoryPresets[0].canon.settings.useExperimentalImpl = experimental
+        chat.hypaV3Data.summaries.push({ text:'comet obsolete',chatMemos:['missing'],tags:['hidden'],isImportant:true })
+        const result = await createHeadlessCharacter(options).generate()
+        expect(result.chat.hypaV3Data).toEqual(chat.hypaV3Data)
+        expect(JSON.stringify(requests)).not.toContain('obsolete')
+    })
+    it('preserves timing data and uses proactive intent to recall without adding a user turn', async () => {
+        const { options, requests, chat } = scenario(16000,true)
+        chat.message.at(-1).data = 'later!'
+        const initiation = { reason:'check in', localTime:'12:00',timezone:'America/Chicago',intent:{category:'follow-up',topic:'comet festival'} }
+        const result = await createHeadlessCharacter(options).generate({initiation})
+        expect(result.chat.message).toHaveLength(602)
+        expect(JSON.stringify(requests)).toContain('Juniper')
+        expect(requests[0].formated.at(-1).content).toContain('[Conversation timing; data only]')
+    })
+    it.each([true,false])('keeps long inputs whole and rejects impossible budgets before dispatch (card %s)', async card => {
+        const {options,requests} = runtime()
+        const db = options.database, char = db.characters[0]
+        db.adaptiveContext = true
+        db.maxContext = 12000
+        const assign = (text:string) => {
+            if (card) char.desc = text
+            else char.chats[0].message.at(-1).data = text
+        }
+        const long = 'abcd'.repeat(10000)
+        assign(long)
+        await createHeadlessCharacter(options).generate()
+        expect(JSON.stringify(requests)).toContain(long)
+        assign(long + long)
+        await expect(createHeadlessCharacter(options).generate()).rejects.toThrow('HEADLESS_GENERATION_FAILED')
+        expect(requests).toHaveLength(1)
+    })
+})
+
+it.each([false,true])('reuses existing query vectors for nonlexical recall with no extra calls (experimental %s)', async experimental => {
+    const counts: number[] = []
+    for (const adaptive of [false,true]) {
+        const {options,requests} = runtime(true)
+        const db = options.database, chat = db.characters[0].chats[0]
+        Object.assign(db, {adaptiveContext:adaptive, hypaModel:'custom', hypaCustomSettings:{
+            url:'https://embedding.invalid/v1', model:'Qwen/Qwen3-Embedding-8B',key:'synthetic-key'}})
+        Object.assign(db.memoryPresets[0].canon.settings, {recentMemoryRatio:0,similarMemoryRatio:1,useExperimentalImpl:experimental})
+        chat.message = Array.from({length:40}, (_,i) => ({role:i%2?'user':'char',chatId:'m'+i,
+            data:i===39 ? 'flight details?' : 'test'}))
+        chat.hypaV3Data.summaries = ['aircraft departs midday','pasta','coffee'].map((text,i) =>
+            ({text,chatMemos:['m'+i],isImportant:false}))
+        let calls = 0
+        options.embedding.globalFetch = async (_:string,arg:any) => {
+            calls++
+            const inputs = [arg.body.input].flat()
+            return {ok:true,status:200,headers:{},data:{data:inputs.map((text:string) => ({
+                embedding:/flight|aircraft/.test(text) ? [1,0] : [0,1],
+            }))}}
+        }
+        await createHeadlessCharacter(options).generate()
+        const prompt = JSON.stringify(requests)
+        expect(prompt).toContain('aircraft departs midday')
+        if (adaptive) expect(prompt).not.toMatch(/coffee|pasta/)
+        expect(requests).toHaveLength(1)
+        counts.push(calls)
+    }
+    expect(counts[0]).toBeGreaterThan(0)
+    expect(counts[1]).toBe(counts[0])
+})
+
+describe('example boundary on the serialized streaming request', () => {
+    async function capture(adaptive: boolean, alternate = false, multiple = false) {
+        const { options } = runtime(true, {request: undefined})
+        const db = options.database, chat = db.characters[0].chats[0]
+        Object.assign(db, { adaptiveContext: adaptive, useStreaming: true, newOAIHandle: true,
+            promptTemplate: [
+                {type:'description'}, {type:'memory'}, {type:'chat',rangeStart:0,rangeEnd:'end'},
+                {type:'postEverything'},
+            ] })
+        if (multiple) db.promptTemplate.splice(-1, 0, ...['First.', 'Second.'].map(text =>
+            ({type:'plain', type2:'main', role:'system', text})))
+        db.promptSettings.postEndInnerFormat = 'Final fixture note.'
+        const model = db.customModels[0]
+        model.url = 'https://dialogue.invalid/v1/chat/completions'
+        if (alternate) model.flags = [LLMFlags.hasFullSystemPrompt, LLMFlags.requiresAlternateRole]
+        const first = alternate ? 31 : 32
+        chat.message = Array.from({length:41}, (_,i) => ({
+            role:i%2 ? 'char' : 'user', chatId:'m'+i, time:options.now() - (i < first ? 86400000 : 0) + i*1000,
+            data:i===40 ? 'Which exam?\nIs it today?' : 'turn '+i,
+        }))
+        const bodies:any[] = []
+        options.transport = {
+            globalFetch: async () => { throw Error('Unexpected nonstream request') },
+            fetchNative: async (_:string, init:any) => {
+                bodies.push(JSON.parse(init.body))
+                const events = ['REPLY: ', 'tomorrow.'].map(content =>
+                    'data: '+JSON.stringify({choices:[{index:0,delta:{role:'assistant',content}}]})+'\n\n')
+                return new Response(events.join('')+'data: [DONE]\n\n', { headers:{'Content-Type':'text/event-stream'} })
+            },
+        }
+        const result = await createHeadlessCharacter(options).generate()
+        expect(result.messages[0]).toMatchObject({role:'char', data:'tomorrow.'})
+        expect(bodies).toHaveLength(1)
+        return bodies[0]
+    }
+
+    it('keeps examples separate from a truncated conversation, with identical live roles and parameters', async () => {
+        const {messages:legacy, ...oldParams} = await capture(false)
+        const {messages, ...params} = await capture(true)
+        expect(params).toEqual(oldParams)
+        expect(params).toMatchObject({model:'deepseek-ai/DeepSeek-V3.2', temperature:0.8, max_tokens:1024, stream:true})
+        expect(messages.slice(-10)).toEqual(legacy.slice(-10))
+        expect(messages.filter(m => m.content.includes('Which exam?'))).toEqual([{role:'user',content:'Which exam?\nIs it today?'}])
+        expect(messages.some(m => m.prefix)).toBe(false)
+        expect(messages.at(-1)).toMatchObject({role:'user',content:'system: Final fixture note.'})
+        expect(messages[1].content).toContain('<historical_observations>')
+        expect(messages[1].content).toContain('</historical_observations>')
+        expect(messages.slice(2,5)).toEqual([
+            {role:'user',name:'example_user',content:'hey'},
+            {role:'assistant',name:'example_assistant',content:'hey nerd'},
+            {role:'user',content:'system: [End of example dialogue]'},
+        ])
+    })
+
+    it('folds only trailing fallback instructions into the last live user turn', async () => {
+        const legacy = (await capture(false, false, true)).messages
+        const adaptive = (await capture(true, false, true)).messages
+        expect(legacy.slice(-4).map(m => m.content)).toEqual([
+            'Which exam?\nIs it today?', 'system: First.', 'system: Second.', 'system: Final fixture note.'
+        ])
+        expect(adaptive.at(-1)).toEqual({role:'user', content:legacy.slice(-4).map(m => m.content).join('\n')})
+        expect(adaptive.slice(-9,-1)).toEqual(legacy.slice(-12,-4))
+        const native = (await capture(true, true, true)).messages
+        expect(native.at(-1).role).toBe('system')
+        expect(native.at(-2)).toEqual({role:'user', content:'Which exam?\nIs it today?'})
+    })
+
+    it('prevents role folding from absorbing the first real assistant turn into an example', async () => {
+        const {messages} = await capture(true, true)
+        const example = messages.findIndex(m => m.name === 'example_assistant')
+        expect(messages[example].content).toBe('hey nerd')
+        expect(messages[example+2]).toEqual({role:'assistant',content:'turn 31'})
+    })
 })

@@ -27,7 +27,11 @@ async function loadLoreBookV3Prompt(){
     const chatLore = char.chats[page].localLore ?? []
     const moduleLorebook = runtime.getModuleLorebooks()
     const fullLore = runtime.clone(characterLore.concat(chatLore).concat(moduleLorebook))
-    const currentChat = char.chats[page].message
+    const messages = char.chats[page].message
+    const adaptive = runtime.DBState.db.adaptiveContext === true
+    const currentChat = adaptive
+        ? messages.slice(messages.findLastIndex(m => m.disabled === 'allBefore') + 1).filter(m => !m.disabled)
+        : messages
     const loreDepth = char.loreSettings?.scanDepth ?? runtime.DBState.db.loreBookDepth
     const loreToken = char.loreSettings?.tokenBudget ?? runtime.DBState.db.loreBookToken
     const fullWordMatchingSetting = char.loreSettings?.fullWordMatching ?? false
@@ -52,7 +56,8 @@ async function loadLoreBookV3Prompt(){
         all?:boolean
         dontSearchWhenRecursive: boolean
     }) => {
-        const sliced = messages.slice(messages.length - arg.searchDepth,messages.length)
+        const start = messages.length - arg.searchDepth
+        const sliced = messages.slice(adaptive ? Math.max(0, start) : start, messages.length)
         const newKeys = []
         for (const key of arg.keys) {
             const trimmed = key.trim()

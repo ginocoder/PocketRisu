@@ -49,7 +49,7 @@ export function createHeadlessRequests(runtime: {
             db, getModelInfo: runtime.getModelInfo, reformater: (...args) => outer.reformater(...args), clone,
         })
         if ('type' in prepared) return prepared
-        prepared.formated = outer.reformater(prepared.formated, prepared.modelInfo)
+        prepared.formated = outer.reformater(prepared.formated, prepared.modelInfo, arg.foldFinalInstructions)
         return provider.requestOpenAI(prepared)
     }
     outer = createCharacterRequests({

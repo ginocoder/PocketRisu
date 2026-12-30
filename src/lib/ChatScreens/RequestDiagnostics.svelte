@@ -60,6 +60,30 @@
                     <dt>Reported retries</dt><dd>{trace.transport.retryAttempt}</dd>
                 {/if}
             </dl>
+            {#if trace.context}
+                {@const ctx = trace.context}
+                <details class="break-words">
+                    <summary class="cursor-pointer">Context · {ctx.mode} · {ctx.input} estimated input tokens</summary>
+                    <dl class="metrics">
+                        {#each Object.entries(ctx.components) as [key, cost]}
+                            <dt>{key}</dt><dd>{cost}</dd>
+                        {/each}
+                        <dt>Role formatting overhead</dt><dd>{ctx.input - Object.values(ctx.components).reduce((a,b) => a+b, 0)}</dd>
+                        <dt>Free after output reserve</dt><dd>{ctx.remaining}</dd>
+                        <dt>Active turns (enabled)</dt><dd>{ctx.range.join('–') || 'None'} · {ctx.boundary}</dd>
+                        <dt>Memories in / out</dt><dd>{ctx.included} / {ctx.excluded}</dd>
+                        {#if ctx.excerpt}<dt>Earlier turn</dt><dd>{ctx.excerpt}</dd>{/if}
+                        {#each ctx.scores ?? [] as hit}
+                            <dt>Eligible record {hit.index + 1}</dt><dd>{hit.reason} · {hit.score}</dd>
+                        {/each}
+                        {#each Object.entries(ctx.omitted ?? {}) as [key, n]}
+                            {#if n}<dt>Excluded · {key}</dt><dd>{n}</dd>{/if}
+                        {/each}
+                    </dl>
+                    <p>Estimated provider role order</p>
+                    <p>{ctx.roles.join(' → ')}</p>
+                </details>
+            {/if}
             {#if trace.network.length}
                 <div>
                     <p class="font-semibold mb-1">Recent OpenAI-compatible transport calls</p>

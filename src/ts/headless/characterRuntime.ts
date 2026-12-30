@@ -30,6 +30,7 @@ import { languageEnglish } from '../../lang/en'
 import type { Database } from '../storage/database.svelte'
 
 export interface HeadlessCharacterOptions {
+    diagnose?: import('../process/characterPipelineCore').CharacterPipelineRuntime['diagnose']
     database: Database
     characterId: string
     chatId: string
@@ -133,7 +134,7 @@ export function createHeadlessCharacter(options: HeadlessCharacterOptions) {
     const inlay = createInlayScreen({ Image: class { constructor() { unsupported('image-generation') } } as any,
         generateAIImage: async () => unsupported('image-generation'), writeInlayImage: async () => unsupported('image-generation'),
     })
-    const runtime: any = { DBState: state, selectedCharID, CharEmotion: emotion, ChatTokenizer, language: languageEnglish,
+    const runtime: any = { diagnose: options.diagnose, DBState: state, selectedCharID, CharEmotion: emotion, ChatTokenizer, language: languageEnglish,
         ...context, ...text, ...modules, ...bindings, ...cbs, ...scripts, ...memory, ...lorebooks, ...assets, ...inlay,
         ...createExampleMessages(cbs.risuChatParser), ...createChatNormalizer(allocateId),
         ...createModelLabel(getDatabase, getCurrentChat, bindings.resolveChatModelBinding, bindings.classicModelIdFor),

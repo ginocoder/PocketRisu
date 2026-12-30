@@ -1,3 +1,4 @@
+import type { RecallSignals } from '../contextAssembly';
 // The original Hypa V3 algorithm, shared by browser and headless runtimes.
 // All state/provider/embedding/UI boundaries are explicit per-instance adapters.
 import type { memoryVector } from './hypamemory';
@@ -113,32 +114,24 @@ async function hypaMemoryV3(
     maxContextTokens: number,
     room: Chat,
     char: character,
-    tokenizer: ChatTokenizer
+    tokenizer: ChatTokenizer,
+    recall?: RecallSignals
 ): Promise<HypaV3Result> {
     const settings = getCurrentHypaV3Preset().settings;
 
     try {
-        if (settings.useExperimentalImpl) {
-            log(logPrefix, "Using experimental implementation.");
-
-            return await hypaMemoryV3MainExp(
-                chats,
-                currentTokens,
-                maxContextTokens,
-                room,
-                char,
-                tokenizer
-            );
+        const run = settings.useExperimentalImpl ? hypaMemoryV3MainExp : hypaMemoryV3Main;
+        const result = await run(chats, currentTokens, maxContextTokens, room, char, tokenizer, recall);
+        if (recall && result.memory && recall.originalCount !== undefined) {
+            // Orphan filtering is a read-time view in adaptive mode. Append only
+            // ordinary new summaries, even on a partially successful batch.
+            recall.eligible = result.memory.summaries;
+            result.memory = {
+                ...room.hypaV3Data,
+                summaries: [...(room.hypaV3Data?.summaries ?? []), ...recall.eligible.slice(recall.originalCount)],
+            };
         }
-
-        return await hypaMemoryV3Main(
-            chats,
-            currentTokens,
-            maxContextTokens,
-            room,
-            char,
-            tokenizer
-        );
+        return result;
     } catch (error) {
         if (error instanceof Error) {
             // Standard Error instance
@@ -171,7 +164,8 @@ async function hypaMemoryV3MainExp(
     maxContextTokens: number,
     room: Chat,
     char: character,
-    tokenizer: ChatTokenizer
+    tokenizer: ChatTokenizer,
+    recall?: RecallSignals
 ): Promise<HypaV3Result> {
     const db = getDatabase();
     const settings = getCurrentHypaV3Preset().settings;
@@ -200,6 +194,8 @@ async function hypaMemoryV3MainExp(
     if (!settings.preserveOrphanedMemory) {
         cleanOrphanedSummary(chats, data);
     }
+
+    if (recall) recall.originalCount = data.summaries.length;
 
     // Determine starting index
     let startIdx = 0;
@@ -254,7 +250,7 @@ async function hypaMemoryV3MainExp(
         }
 
         if (chats.length - startIdx <= settings.queryChatCount) {
-            if (currentTokens <= maxContextTokens) {
+            if (recall || currentTokens <= maxContextTokens) {
                 break;
             } else {
                 return {
@@ -731,6 +727,12 @@ async function hypaMemoryV3MainExp(
                 );
                 // End of performance measurement: similarity search
 
+                if (recall) {
+                    for (const [chunk, score] of batchScoredResults.at(-1) ?? []) {
+                        const key = chunk.metadata.text;
+                        recall.semantic.set(key, Math.max(score, recall.semantic.get(key) ?? -Infinity));
+                    }
+                }
                 const rankedChunks = simpleCC<EmbeddingResult<Summary>>(
                     batchScoredResults,
                     (listIndex) => queries[listIndex].weight
@@ -795,6 +797,10 @@ async function hypaMemoryV3MainExp(
             consumedSimilarMemoryTokens
         );
     }
+
+    // Adaptive assembly consumes the existing similarity signal but owns the
+    // final budget and selection. No random fill or legacy size rejection.
+    if (recall) return { currentTokens, chats, memory: toSerializableHypaV3Data(data) };
 
     // Select random summaries
     let reservedRandomMemoryTokens = Math.floor(
@@ -951,7 +957,8 @@ async function hypaMemoryV3Main(
     maxContextTokens: number,
     room: Chat,
     char: character,
-    tokenizer: ChatTokenizer
+    tokenizer: ChatTokenizer,
+    recall?: RecallSignals
 ): Promise<HypaV3Result> {
     const db = getDatabase();
     const settings = getCurrentHypaV3Preset().settings;
@@ -980,6 +987,8 @@ async function hypaMemoryV3Main(
     if (!settings.preserveOrphanedMemory) {
         cleanOrphanedSummary(chats, data);
     }
+
+    if (recall) recall.originalCount = data.summaries.length;
 
     // Determine starting index
     let startIdx = 0;
@@ -1037,7 +1046,7 @@ async function hypaMemoryV3Main(
         }
 
         if (chats.length - startIdx <= settings.queryChatCount) {
-            if (currentTokens <= maxContextTokens) {
+            if (recall || currentTokens <= maxContextTokens) {
                 break;
             } else {
                 return {
@@ -1400,6 +1409,12 @@ async function hypaMemoryV3Main(
                     scoredLists.push(scoredChunks);
                 }
 
+                if (recall) {
+                    for (const [chunk, score] of scoredLists[recentChats.length - 1] ?? []) {
+                        const key = chunk.summary.text;
+                        recall.semantic.set(key, Math.max(score, recall.semantic.get(key) ?? -Infinity));
+                    }
+                }
                 const rankedChunks = simpleCC<SummaryChunk>(
                     scoredLists,
                     (listIndex, totalLists) => {
@@ -1459,6 +1474,10 @@ async function hypaMemoryV3Main(
             consumedSimilarMemoryTokens
         );
     }
+
+    // Adaptive assembly consumes the existing similarity signal but owns the
+    // final budget and selection. No random fill or legacy size rejection.
+    if (recall) return { currentTokens, chats, memory: toSerializableHypaV3Data(data) };
 
     // Select random summaries
     let reservedRandomMemoryTokens = Math.floor(

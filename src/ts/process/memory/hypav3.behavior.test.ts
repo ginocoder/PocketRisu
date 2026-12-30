@@ -48,3 +48,17 @@ describe('Hypa V3 preserved algorithm baseline', () => {
         expect(state.requests.length).toBeGreaterThan(0)
     })
 })
+
+it.each([false,true])('keeps maintenance requests and newly appended records equivalent under pressure (experimental %s)',async experimental => {
+    state.db.memoryPresets[0].canon.settings.useExperimentalImpl = experimental
+    const chats = Array.from({length:20},(_,i) => ({role:i%2?'assistant':'user',memo:'m'+i,content:'test '+i+'x'.repeat(1400)}))
+    const tokens = chats.reduce((n,m) => n+m.content.length+3,1024)
+    const run = (adaptive:boolean) => hypaMemoryV3(chats as any,tokens,16000,state.room,state.char,tokenizer as any,
+        adaptive ? {semantic:new Map()} : undefined)
+    const legacy = await run(false)
+    const calls = state.requests.length
+    expect(calls).toBeGreaterThan(0)
+    const adaptive = await run(true)
+    expect(adaptive.memory.summaries).toEqual(legacy.memory.summaries)
+    expect(state.requests).toHaveLength(2*calls)
+})

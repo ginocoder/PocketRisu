@@ -1,3 +1,6 @@
+import { requiredStart, sectionFor, selectContext, summarizeContext, type Component, type RecallSignals, type Selection, type Turn } from './contextAssembly'
+import { formatProviderRoles, providerRoleFlags } from './request/characterRequestCore'
+import { LLMFormat } from '../model/types'
 import { scheduleStreamingFrame } from './streamingFrame';
 import type { PipelineDiagnosticEvent, DiagnosticOutcome } from './requestDiagnostics';
 // The existing full character pipeline with per-instance platform adapters.
@@ -757,6 +760,14 @@ async function sendChat(chatProcessIndex = -1,arg:{
     }
 
     //await tokenize currernt
+    const adaptive = DBState.db.adaptiveContext === true
+    const inspect = DBState.db.inspectContext === true
+    const recall: RecallSignals = { semantic: new Map() }
+    const turns: Turn[] = []
+    const sections = new WeakMap<OpenAIChat, Component>()
+    const positions = new Map<OpenAIChat, number>()
+    const count = (chat: OpenAIChat) => tokenizer.tokenizeChat(chat, { countThoughts: adaptive })
+    let selection: Selection | undefined
     let currentTokens = maxResponseTokens
     let supaMemoryCardUsed = false
     
@@ -974,13 +985,18 @@ async function sendChat(chatProcessIndex = -1,arg:{
         }
     }
     
+    const fixedTokens = currentTokens
     const examples = exampleMessage(currentChar, getUserName())
+    let exampleTokens = 0
 
     for(const example of examples){
-        currentTokens += await tokenizer.tokenizeChat(example)
+        const tokens = await tokenizer.tokenizeChat(example)
+        exampleTokens += tokens
+        currentTokens += tokens
+        sections.set(example, 'examples')
     }
 
-    let chats:OpenAIChat[] = examples
+    let chats:OpenAIChat[] = [...examples]
 
     if(!mainModel.startsWith('novelai') && !DBState.db?.promptSettings?.trimStartNewChat){
         chats.push({
@@ -1044,6 +1060,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         }
     }
 
+    const prefix = chats.slice(examples.length)
     let index = 0
     for(const msg of ms){
         let formatedChat = (await processScriptFull(nowChatroom,risuChatParser(msg.data, {chara: currentChar, role: msg.role}), 'editprocess', index, {
@@ -1220,7 +1237,13 @@ async function sendChat(chatProcessIndex = -1,arg:{
             delete chat.multimodals
         }
         chats.push(chat)
-        currentTokens += await tokenizer.tokenizeChat(chat)
+        const tokens = await tokenizer.tokenizeChat(chat)
+        currentTokens += tokens
+        if (adaptive || inspect) {
+            positions.set(chat, index)
+            sections.set(chat, 'history')
+            turns.push({ chat, time: msg.time, tokens: adaptive && thoughts.length ? await count(chat) : tokens })
+        }
         index++
     }
     log(JSON.stringify(chats, null, 2))
@@ -1229,21 +1252,36 @@ async function sendChat(chatProcessIndex = -1,arg:{
         return (v.pos === 'depth' && v.depth > 0) || v.pos === 'reverse_depth'
     })
 
+    let depthCost = 0
     for(const depthPrompt of depthPrompts){
         const chat:OpenAIChat = {
             role: depthPrompt.role,
             content: risuChatParser(resolvePosition(depthPrompt.prompt), {chara: currentChar})
         }
-        currentTokens += await tokenizer.tokenizeChat(chat)
+        const tokens = await tokenizer.tokenizeChat(chat)
+        depthCost += tokens
+        currentTokens += tokens
     }
     
-    if(getActiveHypaV3Preset(DBState.db, nowChatroom, currentChat)){
+    const activePreset = getActiveHypaV3Preset(DBState.db, nowChatroom, currentChat)
+    const available = maxContextTokens - fixedTokens - exampleTokens - depthCost
+    const anchor = requiredStart(turns)
+    const required = turns.slice(anchor)
+    function rejectContext(reason: string) {
+        alertError(language.errors.toomuchtoken + "\n" + reason + " (context " + maxContextTokens + ", reserved output " + maxResponseTokens + ")")
+        if (realChatId) clearPendingSend(realChatId)
+        return false
+    }
+    if (adaptive && (!Number.isFinite(available) || available < required.reduce((sum, t) => sum + t.tokens, 0))) {
+        return rejectContext('Instructions, examples and the current turn need more room. Increase context or reduce the input.')
+    }
+    if(activePreset){
         stageTimings.stage1Duration = now() - stageTimings.stage1Start
         setGenerationStage(genKey, 2)
         stageTimings.stage2Start = now()
         log("Current chat's hypaV3 Data: ", currentChat.hypaV3Data)
         diagnose({ type: 'stage', stage: 'memory' })
-        const sp = await hypaMemoryV3(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer)
+        const sp = await hypaMemoryV3(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer, adaptive ? recall : undefined)
         if(sp.error){
             // Save new summary
             if (sp.memory) {
@@ -1267,7 +1305,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
     }
     else{
         stageTimings.stage1Duration = now() - stageTimings.stage1Start
-        while(currentTokens > maxContextTokens){
+        while(!adaptive && currentTokens > maxContextTokens){
             if(chats.length <= 1){
                 // Spell out the budget: most reports of this error are a stray
                 // max-response (e.g. 65535 from an imported prompt preset) or
@@ -1284,6 +1322,24 @@ async function sendChat(chatProcessIndex = -1,arg:{
     }
 
     diagnose({ type: 'stage', stage: 'assembling' })
+    const totalRecords = currentChat.hypaV3Data?.summaries?.length ?? 0
+    if (adaptive) {
+        const plan = await selectContext({
+            turns, available, signals: recall, totalRecords, count,
+            topic: arg.initiation?.intent?.topic || arg.initiation?.reason,
+            memoryLimit: activePreset ? Math.floor(maxContextTokens * activePreset.settings.memoryTokensRatio) : 512,
+        })
+        selection = plan.selection
+        chats = [...(promptTemplate ? [] : examples)]
+        if (plan.memory) chats.push(plan.memory)
+        if (selection.start === 0) chats.push(...prefix)
+        chats.push(...turns.slice(selection.start).map(turn => turn.chat))
+        if (!chats.length && !promptTemplate) return rejectContext('No active turn.')
+    }
+    for (const message of chats) {
+        if (message.memo === 'supaMemory' || message.memo === 'hypaMemory') sections.set(message, 'memory')
+        else if (!sections.has(message)) sections.set(message, 'history')
+    }
     let biases:[string,number][] = DBState.db.bias.concat(currentChar.bias).map((v) => {
         return [risuChatParser(v[0].replaceAll("\\n","\n").replaceAll("\\r","\r").replaceAll("\\\\","\\"), {chara: currentChar}),v[1]]
     })
@@ -1322,6 +1378,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
             content: risuChatParser(resolvePosition(depthPrompt.prompt), {chara: currentChar})
         }
         const depth = depthPrompt.pos === 'depth' ? (depthPrompt.depth) : (unformated.chats.length - depthPrompt.depth)
+        sections.set(chat, 'lore')
         unformated.chats.splice(depth,0,chat)
     }
 
@@ -1363,18 +1420,25 @@ async function sendChat(chatProcessIndex = -1,arg:{
         })
     }
 
+    let section: Component = 'instructions'
+    let examplesPending = adaptive && !!promptTemplate && examples.length > 0
+    const emitted = new Set<OpenAIChat>()
+    const wrappedMemory = new WeakSet<OpenAIChat>()
     function pushPrompts(cha:OpenAIChat[]){
         for(const chat of cha){
             if(!chat.content.trim() && !(chat.multimodals && chat.multimodals.length > 0)){
                 continue
             }
+            if (adaptive) emitted.add(chat)
+            if (!sections.has(chat)) sections.set(chat, section)
             if(!(mainModel.startsWith('gpt') || mainModel.startsWith('claude') || mainModel === 'openrouter' || mainModel === 'reverse_proxy')){
                 formated.push(chat)
                 continue
             }
             if(chat.role === 'system'){
                 const endf = formated.at(-1)
-                if(endf && endf.role === 'system' && endf.memo === chat.memo && endf.name === chat.name){
+                if(endf && endf.role === 'system' && endf.memo === chat.memo && endf.name === chat.name
+                    && (!adaptive || (sections.get(endf) === sections.get(chat) && !positions.has(chat) && !positions.has(endf)))){
                     formated[formated.length - 1].content += '\n\n' + chat.content
                 }
                 else{
@@ -1403,6 +1467,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         const template = promptTemplate
 
         for(const card of template){
+            section = sectionFor(card.type)
             switch(card.type){
                 case 'persona':{
                     let pmt = clone(unformated.personaPrompt)
@@ -1512,6 +1577,11 @@ async function sendChat(chatProcessIndex = -1,arg:{
                     break
                 }
                 case 'chat':{
+                    if (examplesPending) {
+                        const asSystem = usingPromptTemplate && DBState.db.promptSettings.sendChatAsSystem && !card.chatAsOriginalOnSystem
+                        pushPrompts(asSystem ? systemizeChat(examples) : examples)
+                        examplesPending = false
+                    }
                     let start = card.rangeStart
                     let end = (card.rangeEnd === 'end') ? unformated.chats.length : card.rangeEnd
                     if(start === -1000){
@@ -1558,11 +1628,19 @@ async function sendChat(chatProcessIndex = -1,arg:{
                     break
                 }
                 case 'memory':{
-                    let pmt = clone(memories)
+                    const pmt = clone(memories)
+                    // An authored memory wrapper can contain instructions of
+                    // its own. Empty recall clears only its slot.
+                    if (adaptive && activePreset && card.innerFormat && !pmt.length) {
+                        pmt.push({ role: 'system', content: '' })
+                    }
                     applyPromptBlockRole(pmt, card.role2)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(card.innerFormat, {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            const wrapper = risuChatParser(card.innerFormat, {chara: currentChar})
+                            if (adaptive && wrapper.replace('{{slot}}', '').trim()) wrappedMemory.add(pmt[i])
+                            if (adaptive && (!wrapper.includes('{{slot}}') || !pmt[i].content)) sections.set(pmt[i], 'instructions')
+                            pmt[i].content = wrapper.replace('{{slot}}', pmt[i].content)
 
                             if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
                                 pushPromptInfoBody(pmt[i].role, card.innerFormat, promptBodyformatedForChatStore)
@@ -1593,12 +1671,16 @@ async function sendChat(chatProcessIndex = -1,arg:{
     }
     else{
         for(let i=0;i<formatOrder.length;i++){
+            section = sectionFor(formatOrder[i])
             const cha = unformated[formatOrder[i]]
             pushPrompts(cha)
         }
     }
 
 
+    if (adaptive && (examplesPending || required.some(turn => !emitted.has(turn.chat)))) {
+        return rejectContext('The template omitted examples or the current turn. Check chat ranges or switch to legacy mode.')
+    }
     formated = formated.map((v) => {
         v.content = v.content.trim()
         return v
@@ -1629,13 +1711,14 @@ async function sendChat(chatProcessIndex = -1,arg:{
     }
 
     //token rechecking
+    let foldFinalInstructions = false
     let inputTokens = 0
 
-    for(const chat of formated){
-        inputTokens += await tokenizer.tokenizeChat(chat)
+    if (!adaptive) {
+        for(const chat of formated) inputTokens += await tokenizer.tokenizeChat(chat)
     }
 
-    if(inputTokens > maxContextTokens){
+    if(!adaptive && inputTokens > maxContextTokens){
         let pointer = 0
         while(inputTokens > maxContextTokens){
             if(pointer >= formated.length){
@@ -1652,6 +1735,73 @@ async function sendChat(chatProcessIndex = -1,arg:{
         formated = formated.filter((v) => {
             return v.content !== ''  || (v.multimodals && v.multimodals.length > 0)
         })
+    }
+
+    if (adaptive || inspect) {
+        const binding = resolveChatModelBinding(currentChat, 'model')
+        const model = getModelInfo(mainModel)
+        const flags = binding.kind === 'modelPreset' ? providerRoleFlags(binding.preset) : model.flags
+        const format = mainModel === 'reverse_proxy' ? DBState.db.customAPIFormat : model.format
+        const stripMarkers = binding.kind === 'classic' && DBState.db.newOAIHandle &&
+            (format === LLMFormat.OpenAICompatible || format === LLMFormat.Mistral || format === LLMFormat.NanoGPT)
+        // Adaptive selection keeps examples even when the original NewChat
+        // marker is outside the window. Some serializers also erase that
+        // marker. Separate the two transcripts before same-role folding.
+        if (adaptive && examples.length) {
+            const end = formated.findLastIndex(m => sections.get(m) === 'examples')
+            const next = formated[end + 1]
+            const replaceMarker = stripMarkers && next?.memo === 'NewChat'
+            const live = replaceMarker ? formated[end + 2] : next
+            if (end >= 0 && sections.get(live) === 'history' && live.memo !== 'NewChat') {
+                const boundary: OpenAIChat = { role: 'system', content: '[End of example dialogue]' }
+                sections.set(boundary, 'examples')
+                formated.splice(end + 1, replaceMarker ? 1 : 0, boundary)
+            }
+        }
+        const renderedCosts = new Map<OpenAIChat, number>()
+        // Recheck after template expansion, depth, Lua and provider role folding.
+        // Eliminate whole optional blocks only, without re-running any scripts.
+        while (true) {
+            const lastSpeaker = formated.findLast(m => m.role !== 'system')
+            foldFinalInstructions = adaptive && binding.kind === 'classic' && format === LLMFormat.OpenAICompatible &&
+                lastSpeaker?.role === 'user' && positions.has(lastSpeaker)
+            const shaped = formatProviderRoles(clone(formated), flags, DBState.db, foldFinalInstructions)
+            // OpenAI-compatible requestCore drops new-chat separators after
+            // folding. Keep their pre-folding cost as a conservative bound.
+            const provider = stripMarkers ? shaped.filter(m => !m.memo?.startsWith('NewChat') && m.content !== '') : shaped
+            const costs: number[] = []
+            for (const chat of formated) {
+                if (!renderedCosts.has(chat)) renderedCosts.set(chat, await count(chat))
+                costs.push(renderedCosts.get(chat))
+            }
+            let serialized = 0
+            for (const chat of provider) serialized += await count(chat)
+            const estimate = Math.max(serialized, costs.reduce((a,b) => a+b, 0))
+            if (adaptive) inputTokens = estimate
+            if (adaptive && estimate + maxResponseTokens > maxContextTokens) {
+                const removable = formated.find(chat => positions.has(chat) && positions.get(chat) < anchor)
+                    ?? formated.find(chat => sections.get(chat) === 'memory' && !wrappedMemory.has(chat))
+                    ?? formated.find(chat => prefix.includes(chat))
+                if (!removable) return rejectContext('Formatted instructions and current turn exceed the available input budget.')
+                if (sections.get(removable) === 'memory') {
+                    selection.omitted.budget += selection.selected.length
+                    selection.selected = []
+                    delete selection.excerpt
+                }
+                selection.boundary = 'budget'
+                formated = formated.filter(chat => chat !== removable)
+                continue
+            }
+            if (inspect) {
+                const metrics = currentChat.hypaV3Data?.metrics
+                const included = selection?.selected.length ?? (metrics ? Object.values(metrics).flat().length : 0)
+                diagnose({ type: 'context', value: summarizeContext({
+                    messages: formated, costs, sections, positions, provider, input: estimate, reserve: maxResponseTokens,
+                    limit: maxContextTokens, selection, included, total: totalRecords,
+                }) })
+            }
+            break
+        }
     }
 
     //estimate tokens
@@ -1705,6 +1855,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
     diagnose({ type: 'budget', inputTokens, outputTokens, maxContext: maxContextTokens })
     diagnose({ type: 'stage', stage: 'request' })
     const req = await requestChatData({
+        foldFinalInstructions,
         formated: formated,
         biasString: biases,
         currentChar: currentChar,

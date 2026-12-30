@@ -25,7 +25,7 @@ import { setDatabase, getDatabase } from '../storage/database.svelte'
 import { createBlankChar } from '../characters'
 import { forageStorage } from '../globalApi.svelte'
 import { selectedCharID } from '../stores.svelte'
-import { generationStates } from './generationState'
+import { generationStates, endGeneration } from './generationState'
 import { createHypaV3Preset } from './memory/hypav3Preset'
 import { sendChat, previewFormated } from './index.svelte'
 
@@ -225,4 +225,90 @@ describe('normal character pipeline baseline with synthetic data', () => {
         expect(get(visionProgress).size).toBe(0)
     })
 
+})
+
+describe('adaptive browser context', () => {
+    it('respects custom ordering, active lore, persona, chat ranges, example roles and post instructions', async () => {
+        const db = getDatabase()
+        db.adaptiveContext = true
+        db.inspectContext = true
+        db.personaPrompt = 'A student.'
+        db.promptTemplate = [
+            {type:'plain',role:'system',type2:'main',text:'Main instruction.'},
+            {type:'description'}, {type:'persona'}, {type:'lorebook'},
+            {type:'chat',rangeStart:-2,rangeEnd:'end'}, {type:'postEverything'},
+        ] as any
+        db.promptSettings.postEndInnerFormat = 'End instruction.'
+        db.characters[0].globalLore = ['exam','spacecraft'].map(key => ({ key, content:'Lore for '+key,
+            comment:'fixture',mode:'normal',insertorder:10,alwaysActive:false,selective:false,secondkey:'' }))
+        expect(await sendChat()).toBe(true)
+        const payload = recorded.requests[0].formated
+        const body = payload.map((m:any) => m.content).join('\n')
+        expect(body).toContain('Main instruction.')
+        expect(body).toContain('A student.')
+        expect(body).toContain('Lore for exam')
+        expect(body).not.toContain('Lore for spacecraft')
+        expect(body).not.toContain('My exam is tomorrow.')
+        expect(body).toContain('hey nerd\n[End of example dialogue]\nat nine, right?')
+        expect(payload.at(-1).content).toBe('End instruction.')
+        expect(payload.at(-2).content).toBe('yeah')
+        const info = get(requestDiagnostics).get('chat').context
+        expect(info.range).toEqual([2,3])
+        expect(info.components.identity).toBeGreaterThan(0)
+        expect(info.components.lore).toBeGreaterThan(0)
+        expect(JSON.stringify(info)).not.toMatch(/Rin|student|Lore for exam|nerd|Alex/)
+    })
+    it('regenerates from the same user turn after removing the previous swipe and can switch back', async () => {
+        const db = getDatabase(), chat = db.characters[0].chats[0]
+        db.adaptiveContext = true
+        expect(await sendChat()).toBe(true)
+        expect(get(requestDiagnostics).get('chat').context).toBeUndefined()
+        endGeneration(chat.id)
+        getDatabase().characters[0].chats[0].message.pop()
+        expect(await sendChat()).toBe(true)
+        expect(recorded.requests[1]).toEqual(recorded.requests[0])
+        endGeneration(chat.id)
+        getDatabase().characters[0].chats[0].message.pop()
+        db.adaptiveContext = false
+        db.inspectContext = true
+        expect(await sendChat()).toBe(true)
+        expect(get(requestDiagnostics).get('chat').context.mode).toBe('legacy')
+        expect(recorded.requests[2].formated.some((m:any) => m.content === 'yeah')).toBe(true)
+    })
+})
+
+it.each([false,true])('keeps authored memory wrappers with and without matching evidence (match %s)', async match => {
+    const db = getDatabase(), chat = db.characters[0].chats[0]
+    db.adaptiveContext = db.inspectContext = true
+    db.promptTemplate = [{type:'description'}, {type:'memory',role2:'user',innerFormat:'Reference section: {{slot}}'},
+        {type:'chat',rangeStart:0,rangeEnd:'end'}] as any
+    const preset = createHypaV3Preset('Synthetic', { recentMemoryRatio:1,similarMemoryRatio:0 })
+    db.memoryPresetId = chat.memoryPresetId = 'mem'
+    db.memoryPresets = [{id:'mem',name:'Synthetic',canon:{source:'hypaV3',settings:preset.settings,budget:1},blocks:[]}]
+    chat.message = Array.from({length:41},(_,i) => ({role:i%2?'char':'user',chatId:'t'+i,
+        data:i===40 ? 'Which train station?' : 'A rainy day.'}))
+    chat.hypaV3Data = {summaries:[{text:match?'Juniper station':'Oak tree',chatMemos:['t0'],isImportant:false}]}
+    expect(await sendChat()).toBe(true)
+    const wrapper = recorded.requests[0].formated.find((m:any) => m.content.startsWith('Reference section:'))
+    expect(wrapper.role).toBe('user')
+    expect(wrapper.content.includes('Juniper station')).toBe(match)
+    expect(wrapper.content).not.toContain('Oak tree')
+    expect(get(requestDiagnostics).get('chat').context.included).toBe(match?1:0)
+})
+
+it('keeps disabled and reset history out of both active context and conditional lore', async () => {
+    const db = getDatabase(), char = db.characters[0], chat = char.chats[0]
+    db.adaptiveContext = true
+    chat.message = [
+        {role:'user',chatId:'hidden1',data:'opal box behind stairs'},
+        {role:'char',chatId:'reset',data:'start again',disabled:'allBefore'},
+        {role:'user',chatId:'hidden2',data:'opal box upstairs',disabled:true},
+        {role:'user',chatId:'latest',data:'Remember the opal box?'},
+    ]
+    char.globalLore = [{key:'stairs',comment:'test',content:'Hidden clue',insertorder:20,secondkey:'',
+        alwaysActive:false,mode:'normal',selective:false}]
+    expect(await sendChat()).toBe(true)
+    const prompt = JSON.stringify(recorded.requests[0].formated)
+    expect(prompt).toContain('Remember the opal box?')
+    expect(prompt).not.toMatch(/stairs|start again|Hidden clue/)
 })

@@ -19,6 +19,7 @@ export const diagnosticStages = {
 export type DiagnosticStage = keyof typeof diagnosticStages
 export type DiagnosticOutcome = 'completed' | 'failed' | 'stopped' | 'preview'
 export type PipelineDiagnosticEvent =
+    | { type: 'context'; value: import('./contextAssembly').ContextInspection }
     | { type: 'start' }
     | { type: 'stage'; stage: DiagnosticStage }
     | { type: 'budget'; inputTokens: number; outputTokens: number; maxContext: number }
@@ -47,6 +48,7 @@ export interface RequestDiagnostic {
     network: { boundary: 'headers' | 'body'; tick: number; endedTick?: number; status?: number; failed?: boolean }[]
     firstChunkTick?: number
     lastChunkTick?: number
+    context?: import('./contextAssembly').ContextInspection
     budget?: { inputTokens: number; outputTokens: number; maxContext: number }
     transport?: {
         phase: RequestPhase; thinkingTokens: number; responseTokens: number
@@ -82,6 +84,8 @@ export function recordPipelineDiagnostic(chatKey: string, generationId: string, 
             value.stages = value.stages.map((stage, i, all) => i === all.length - 1 ? { ...stage, endedTick: tick } : stage)
             value.stages.push({ stage: event.stage, tick })
             if (value.stages.length > MAX_DIAGNOSTIC_STAGES) { value.stages.shift(); value.omittedStages++ }
+        } else if (event.type === 'context') {
+            value.context = event.value
         } else if (event.type === 'budget') {
             value.budget = { inputTokens: count(event.inputTokens), outputTokens: count(event.outputTokens), maxContext: count(event.maxContext) }
         } else if (event.type === 'chunk') {

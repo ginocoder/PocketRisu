@@ -1491,6 +1491,8 @@ export interface Database{
     // Persist outgoing provider requests (body + assembled response + tokens)
     // to save/request-logs.db. Default on; the token usage statistics come from
     // the same write, so turning it off stops both.
+    adaptiveContext?: boolean
+    inspectContext?: boolean
     requestLogEnabled: boolean
     // Send `stream_options: {include_usage: true}` on streaming OpenAI-compatible
     // requests so token counts reach the usage statistics. Default off.

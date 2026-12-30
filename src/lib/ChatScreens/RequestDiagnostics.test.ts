@@ -19,6 +19,15 @@ test('renders a collapsed accessible panel, updates live, freezes totals and cle
         details.querySelector('summary')!.click()
         expect(details.open).toBe(true)
         record('a', 'id', { type: 'stage', stage: 'request' }); flushSync()
+        record('a', 'id', { type:'context', value: {
+            mode:'adaptive', input:300, reserve:1024, remaining:10676,
+            components:{identity:150, history:150}, roles:['system','user'], range:[4,7],
+            included:0, excluded:2, boundary:'pause', omitted:{inactive:0,duplicate:1,unrelated:1,budget:0},
+        } }); flushSync()
+        expect(target.textContent).toContain('300 estimated input tokens')
+        expect(target.textContent).toContain('system → user')
+        expect(target.textContent).toContain('4–7')
+        expect(target.textContent).toContain('Excluded · duplicate')
         vi.advanceTimersByTime(31000); flushSync()
         expect(target.textContent).toContain('31.0s')
         expect(target.textContent).toContain('over 30 seconds')

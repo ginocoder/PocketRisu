@@ -189,11 +189,14 @@ async function requestChatData(arg:requestDataArgument, model:ModelModeExtended,
     }
 }
 
-function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
+function reformater(formated: OpenAIChat[], modelInfo: LLMModel | LLMFlags[], foldFinalInstructions = false) {
+    return formatProviderRoles(formated, Array.isArray(modelInfo) ? modelInfo : modelInfo.flags, runtime.getDatabase(), foldFinalInstructions)
+}
 
-    const flags = Array.isArray(modelInfo) ? modelInfo : modelInfo.flags
-    
-    const db = runtime.getDatabase()
+return { requestChatData, reformater };
+}
+
+export function formatProviderRoles(formated: OpenAIChat[], flags: LLMFlags[], db: ReturnType<CharacterRequestRuntime['getDatabase']>, foldFinalInstructions = false) {
     let systemPrompt:OpenAIChat|null = null
 
     if(!flags.includes(LLMFlags.hasFullSystemPrompt)){
@@ -209,14 +212,26 @@ function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
             }
         }
 
+        // Remember the original boundary before system messages become user turns.
+        const last = foldFinalInstructions ? formated.findLastIndex(m => m.role !== 'system') : -1
         for(let i=0;i<formated.length;i++){
             if(formated[i].role === 'system'){
                 formated[i].content = db.systemContentReplacement ? db.systemContentReplacement.replace('{{slot}}', formated[i].content) : `system: ${formated[i].content}`
                 formated[i].role = db.systemRoleReplacement || 'user'
             }
         }
+        // Multiple fallback instructions must not look like separate new speakers.
+        // Keep native system roles, named examples and all earlier turns intact.
+        if (last >= 0 && last + 2 < formated.length && !flags.includes(LLMFlags.requiresAlternateRole)) {
+            const tail = formated.slice(last)
+            if (tail.every(m => m.role === 'user' && !m.name && !m.cachePoint && !m.attr?.length &&
+                !m.thoughts?.length && !m.multimodals?.length && !m.memo?.startsWith('NewChat'))) {
+                formated[last].content = tail.map(m => m.content).join('\n')
+                formated.length = last + 1
+            }
+        }
     }
-    
+
     if(flags.includes(LLMFlags.requiresAlternateRole)){
         let newFormated:OpenAIChat[] = []
         for(let i=0;i<formated.length;i++){
@@ -275,7 +290,12 @@ function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
     return formated
 }
 
-
-
-return { requestChatData, reformater };
+export function providerRoleFlags(preset: import('../../preset/types').ModelPreset) {
+    const foldSystem = preset.profileSnapshot.adapterKind === 'openai-compatible' && preset.foldSystemPrompt === true
+    const presetFlags: LLMFlags[] = []
+    if (!foldSystem) presetFlags.push(LLMFlags.hasFullSystemPrompt)
+    else if (preset.keepFirstSystemPrompt) presetFlags.push(LLMFlags.hasFirstSystemPrompt)
+    if (preset.alternateRole) presetFlags.push(LLMFlags.requiresAlternateRole)
+    if (preset.startWithUserInput) presetFlags.push(LLMFlags.mustStartWithUserInput)
+    return presetFlags
 }
