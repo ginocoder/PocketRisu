@@ -126,6 +126,11 @@ function queueStorageOperation(operation) {
 }
 
 const DB_HEX_KEY = Buffer.from('database/database.bin', 'utf-8').toString('hex');
+const changeFeed = require('./change-feed.cjs').createChangeFeed(sqliteDb);
+const chatWriteJournal = require('./chat-write-journal.cjs').createChatWriteJournal(sqliteDb, {
+    retainUnlisted: () => new Set(unlistedChatPosts.keys()),
+    onAccept: event => changeFeed.record(event),
+});
 const assetManifestStore = createAssetManifestStore(sqliteDb, {
     maxCacheBytes: process.env.POCKETRISU_ASSET_MANIFEST_CACHE_BYTES
         ? Number(process.env.POCKETRISU_ASSET_MANIFEST_CACHE_BYTES)
@@ -366,7 +371,7 @@ async function writePendingDb() {
             if (raw) {
                 const dbObj = normalizeJSON(await decodeRisuSave(raw));
                 const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
-                kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb)));
+                chatWriteJournal.checkpoint(fullDb, () => kvSet('database/database.bin', Buffer.from(encodeRisuSaveLegacy(fullDb))));
                 clearPersistFailure();
             }
         }
@@ -397,14 +402,14 @@ function retryDatabasePersistLater(source) {
 // record of that — the next flush writes again, a cold load's included,
 // which then fails rather than rebuild the store without those bodies — and
 // it also retries on its own.
-function retryColdPersistLater(source) {
+function retryColdPersistLater(source, delay = PERSIST_RETRY_MS) {
     if (saveTimers[DB_HEX_KEY]) return;
     const timer = setTimeout(() => {
         queueStorageOperation(async () => {
             if (saveTimers[DB_HEX_KEY] !== timer) return;
             await flushPendingDb();
         }).catch((error) => logger.error(`[${source}] Retry failed:`, error));
-    }, PERSIST_RETRY_MS);
+    }, delay);
     saveTimers[DB_HEX_KEY] = timer;
 }
 
@@ -465,6 +470,7 @@ async function loadDbCacheIfMissing({ createBackup = false } = {}) {
 }
 
 function invalidateDbCache() {
+    changeFeed.reset();
     delete dbCache[DB_HEX_KEY];
     fullChatStore = null;
     pendingActivations.clear();
@@ -807,7 +813,30 @@ async function initChatStoreFromDisk(dbObj) {
             logger.warn(`[Archive] load: could not restore chats from archive rows: ${error?.message || error}`);
         }
     }
+    // Replay acknowledged writes before exposing a cold-loaded snapshot.
+    // Unlisted bodies can precede the client's character/chat metadata patch.
+    for (const entry of chatWriteJournal.entries()) {
+        const chat = await decodeRisuSave(entry.payload);
+        const character = db.characters?.find(c => c?.chaId === entry.character_id);
+        const index = character?.chats?.findIndex(c => c?.id === entry.chat_id) ?? -1;
+        if (index >= 0) {
+            character.chats[index] = chat;
+            unlistedChatPosts.delete(`${entry.character_id}\0${entry.chat_id}`);
+        }
+        else if (Date.now() - entry.accepted_at <= UNLISTED_CHAT_POST_TTL_MS) {
+            unlistedChatPosts.set(`${entry.character_id}\0${entry.chat_id}`, {
+                chaId: entry.character_id, chatId: entry.chat_id, at: entry.accepted_at,
+            });
+            if (!fullChatStore) fullChatStore = new Map();
+            if (!fullChatStore.has(entry.character_id)) fullChatStore.set(entry.character_id, new Map());
+            fullChatStore.get(entry.character_id).set(entry.chat_id, chat);
+        } else chatWriteJournal.remove(entry.character_id, entry.chat_id);
+    }
     initChatStore(db);
+    if (chatWriteJournal.entries().length && !saveTimers[DB_HEX_KEY]) {
+        if (dbCache[DB_HEX_KEY]) scheduleDatabasePersist('journal-recovery');
+        else retryColdPersistLater('journal-recovery', SAVE_INTERVAL);
+    }
     return db;
 }
 
@@ -1163,7 +1192,7 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
 
     const data = Buffer.from(encodeRisuSaveLegacy(fullDb));
     try {
-        kvSet(decodedKey, data);
+        chatWriteJournal.checkpoint(fullDb, () => kvSet(decodedKey, data));
     } catch (err) {
         // Tag with BLOB size so the visibility layer can surface it to the user.
         // The dominant failure mode (better-sqlite3 INT_MAX) is size-driven.
@@ -3268,6 +3297,7 @@ async function importBackupFromSource(dataSource, { maxBytes = 0, totalBytes = 0
         // with no way back from the UI.
         await assertBackupDatabaseDecodable(pendingDatabase);
         kvSet('database/database.bin', pendingDatabase);
+        clearMessagingWork();
         for (const [id, info] of legacyInlayInfoMap.entries()) {
             if (importedInlayIds.has(id) && !importedSidecarIds.has(id)) {
                 writeStagingSidecarSync(id, info);
@@ -3949,6 +3979,9 @@ app.delete('/proxy-stream-jobs/:jobId', async (req, res) => {
 const { createModelJobs } = require('./model-jobs.cjs');
 const modelJobs = createModelJobs({ saveDir: savePath, logger });
 modelJobs.registerRoutes(app, { auth: checkProxyAuth });
+require('./image-observations.cjs').registerImageObservations(app, { db: sqliteDb, auth: checkAuth });
+const pushService = require('./web-push.cjs').registerPush(app, { db: sqliteDb, auth: checkAuth });
+require('./change-feed.cjs').registerChangeFeed(app, { feed: changeFeed, auth: checkAuth });
 
 // app.get('/api/password', async(req, res)=> {
 //     if(password === ''){
@@ -4389,6 +4422,7 @@ app.get('/api/read', async (req, res, next) => {
                 if (req.headers['if-none-match'] === dbEtag) {
                     return res.status(304).end();
                 }
+                res.setHeader('x-state-cursor', JSON.stringify(changeFeed.cursor()));
                 res.setHeader('x-db-etag', dbEtag);
             }
             res.setHeader('Content-Type', 'application/octet-stream');
@@ -4752,7 +4786,7 @@ app.post('/api/write', async (req, res, next) => {
                     const mergedContent = Buffer.from(encodeRisuSaveLegacy(fullDb));
                     // Re-init chat store from merged result
                     initChatStore(fullDb);
-                    kvSet(key, mergedContent);
+                    chatWriteJournal.checkpoint(fullDb, () => kvSet(key, mergedContent));
                     // ETag of what the next /api/read will serve: the
                     // PERSISTED DB, stripped. Not the request bytes — the
                     // split above may have emptied pluginCustomStorage, so
@@ -6484,7 +6518,12 @@ function chatPrefixMatches(chat, base) {
     return prefixFingerprint(messageFingerprints(messages.slice(0, base.count)), base.count) === base.fp;
 }
 
+function chatRevision(chat) {
+    return nodeCrypto.createHash('sha256').update(JSON.stringify(normalizeJSON(chat))).digest('hex');
+}
+
 function sendChatContent(req, res, chat) {
+    res.setHeader('x-chat-revision', chatRevision(chat));
     // The body depends on the base headers, so a cached response must never
     // be reused for a request with different ones.
     res.setHeader('Vary', 'x-chat-base-count, x-chat-base-fp');
@@ -6569,6 +6608,15 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
 
             await ensureChatStore();
 
+            const expectedRevision = req.headers['x-chat-revision'];
+            const previousChat = fullChatStore.get(chaId)?.get(expectedChatId);
+            if (expectedRevision && (!previousChat || expectedRevision !== chatRevision(previousChat))) {
+                return res.status(409).json({ error: 'Chat changed; reload before saving', code: 'CHAT_REVISION_CONFLICT' });
+            }
+            if (chatData.id && chatData.id !== expectedChatId) {
+                return res.status(409).json({ error: 'Chat identity mismatch', code: 'CHAT_ID_MISMATCH' });
+            }
+
             // Delta save: the body holds only the messages after a prefix the
             // client says the server already has. Splice it onto the stored
             // chat only when that prefix verifies; otherwise ask for a full
@@ -6583,6 +6631,10 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
                 chatData.message = stored.message.slice(0, deltaBase.count).concat(chatData.message);
             }
 
+            // Commit the exact accepted body before publishing it in memory or
+            // acknowledging it. The normal snapshot checkpoint retires this row.
+            chatWriteJournal.accept(chaId, expectedChatId, Buffer.from(encodeRisuSaveLegacy(chatData)), Date.now(), req.headers['x-session-id'] || null);
+
             // Update fullChatStore
             if (!fullChatStore.has(chaId)) {
                 fullChatStore.set(chaId, new Map());
@@ -6590,53 +6642,18 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
             fullChatStore.get(chaId).set(expectedChatId, chatData);
             recordChatPost(chaId, expectedChatId);
 
-            // Schedule debounced persist (reuses existing timer mechanism)
-            if (saveTimers[DB_HEX_KEY]) {
-                clearTimeout(saveTimers[DB_HEX_KEY]);
-            }
-            saveTimers[DB_HEX_KEY] = setTimeout(async () => {
-                let failed = false;
-                const cold = !dbCache[DB_HEX_KEY];
-                try {
-                    // If dbCache has stripped DB, persist with merged chats
-                    if (dbCache[DB_HEX_KEY]) {
-                        await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
-                    } else {
-                        // No stripped cache — load, merge, save
-                        const raw = kvGet('database/database.bin');
-                        if (raw) {
-                            const dbObj = normalizeJSON(await decodeRisuSave(raw));
-                            const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
-                            const encoded = Buffer.from(encodeRisuSaveLegacy(fullDb));
-                            try {
-                                kvSet('database/database.bin', encoded);
-                            } catch (err) {
-                                if (err && typeof err === 'object') {
-                                    try { err.attemptedSize = encoded.length; } catch {}
-                                }
-                                throw err;
-                            }
-                        }
-                    }
-                    // Persist succeeded — clear before backup so a backup-only
-                    // failure isn't attributed to data loss.
-                    clearPersistFailure();
-                    try {
-                        createBackupAndRotate();
-                    } catch (backupErr) {
-                        logger.warn('[ChatContent] Backup rotation failed:', backupErr);
-                    }
-                } catch (error) {
-                    logger.error('[ChatContent] Error persisting chat:', error);
-                    recordPersistFailure(error, 'chat-content');
-                    failed = true;
-                } finally {
+            // Checkpoint through the shared queue. The write-ahead journal
+            // already makes the acknowledgement durable before this compaction.
+            if (dbCache[DB_HEX_KEY]) scheduleDatabasePersist('chat-content');
+            else {
+                if (saveTimers[DB_HEX_KEY]) {
+                    clearTimeout(saveTimers[DB_HEX_KEY]);
                     delete saveTimers[DB_HEX_KEY];
                 }
-                if (failed && cold) retryColdPersistLater('chat-content');
-                else if (failed) retryDatabasePersistLater('chat-content');
-            }, SAVE_INTERVAL);
+                retryColdPersistLater('chat-content', SAVE_INTERVAL);
+            }
 
+            res.setHeader('x-chat-revision', chatRevision(chatData));
             res.json({ success: true });
         });
     } catch (error) {
@@ -6669,7 +6686,19 @@ function scanHexFilesInDir(dirPath) {
     return { hexFiles, count: hexFiles.length, totalSize, hasDatabase };
 }
 
+function clearMessagingWork() {
+    chatWriteJournal.clear();
+    // Pending work belongs to the replaced chat snapshot. Never replay it
+    // against imported/restored histories, even when character IDs match.
+    for (const table of ['push_outbox', 'proactive_events', 'proactive_leases']) {
+        if (sqliteDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) {
+            sqliteDb.prepare(`DELETE FROM ${table}`).run();
+        }
+    }
+}
+
 function clearExistingData() {
+    clearMessagingWork();
     kvDelPrefix('assets/');
     kvDelPrefix('inlay/');
     kvDelPrefix('inlay_thumb/');
@@ -8660,6 +8689,7 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             // snapshot, whose data the decode below re-splits from the blob).
             sqliteDb.transaction(() => {
                 kvCopyValue(key, DB_BLOB_KEY);
+                clearMessagingWork();
                 pluginStorage.restoreFrom(snapshotPluginId(key));
             })();
             // The flush above may have left one snapshot over the limits
@@ -9493,6 +9523,9 @@ async function startServer() {
         await migrateInlaysToFilesystem();
         await migrateRemoteBlocksIfNeeded();
         const port = process.env.PORT || 6001;
+        // Opt-in bind address for isolated local development/private hosting.
+        // Preserve upstream's default when no address is configured.
+        const host = process.env.POCKETRISU_HOST || undefined;
         const httpsOptions = await getHttpsOptions();
         let server;
 
@@ -9500,7 +9533,7 @@ async function startServer() {
             // HTTPS
             server = https.createServer(httpsOptions, app);
             setupProxyStreamWebSocket(server);
-            server.listen(port, () => {
+            server.listen(port, host, () => {
                 console.log("[Server] HTTPS server is running.");
                 console.log(`[Server] https://localhost:${port}/`);
             });
@@ -9508,7 +9541,7 @@ async function startServer() {
             // HTTP
             server = http.createServer(app);
             setupProxyStreamWebSocket(server);
-            server.listen(port, () => {
+            server.listen(port, host, () => {
                 console.log("[Server] HTTP server is running.");
                 console.log(`[Server] http://localhost:${port}/`);
             });

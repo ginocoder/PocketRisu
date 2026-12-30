@@ -1011,8 +1011,20 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                         })
                     }
                     else{
-                        const captionResult = await runImageEmbedding(inlayData.data) 
-                        formatedChat += `[${captionResult[0].generated_text}]`
+                        let observation: string | undefined
+                        try {
+                            const response = await fetch('/api/image-observations', {
+                                method: 'POST',
+                                headers: { 'content-type': 'application/json', 'risu-auth': await forageStorage.createAuth() },
+                                body: JSON.stringify({ data: inlayData.data }),
+                            })
+                            if (response.ok) observation = (await response.json()).observation
+                        } catch { /* Preserve the existing caption fallback. */ }
+                        if (observation) formatedChat += `[Image observation]\n${observation}\n[/Image observation]`
+                        else {
+                            const captionResult = await runImageEmbedding(inlayData.data)
+                            formatedChat += `[${captionResult[0].generated_text}]`
+                        }
                     }
                 }
                 if(inlayData?.type === 'video' || inlayData?.type === 'audio'){

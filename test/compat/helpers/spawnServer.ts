@@ -21,6 +21,8 @@ export interface ServerHandle {
   cwd: string
   /** Kill the server and clean up the temp directory. */
   cleanup: () => Promise<void>
+  /** Abrupt death and restart on the same disposable storage. */
+  crashAndRestart: () => Promise<void>
 }
 
 /** Find a free port by binding to 0 and immediately closing. */
@@ -61,7 +63,11 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
 
   const port = await getFreePort()
 
-  const child: ChildProcess = spawn(
+  let child: ChildProcess
+  let exited = false
+  const boot = async () => {
+  exited = false
+  child = spawn(
     process.execPath,
     [SERVER_SCRIPT],
     {
@@ -96,8 +102,16 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
   })
 
   // Track exit state via event listener (set up once, before any cleanup call)
-  let exited = child.exitCode !== null
+  exited = child.exitCode !== null
   child.on('exit', () => { exited = true })
+  }
+  await boot()
+  const crashAndRestart = async () => {
+    const exit = new Promise<void>(resolve => child.once('exit', () => resolve()))
+    child.kill('SIGKILL')
+    await exit
+    await boot()
+  }
 
   const cleanup = async () => {
     if (!exited) {
@@ -113,5 +127,5 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
     await rm(tempDir, { recursive: true, force: true })
   }
 
-  return { port, password: TEST_PASSWORD, cwd: tempDir, cleanup }
+  return { port, password: TEST_PASSWORD, cwd: tempDir, cleanup, crashAndRestart }
 }

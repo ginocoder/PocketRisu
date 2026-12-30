@@ -50,7 +50,12 @@ dist.zip
 !/scripts/portable/
 !/scripts/termux/
 !/scripts/check-help-keys.mjs
+!/scripts/migration/
+!/scripts/audit-migration.mjs
 .env
+.env.*
+!.env.example
+.local-dev/
 /server/node/ssl/certificate
 /bin/
 
@@ -58,3 +63,6 @@ dist.zip
 # Due to Cargo.lock makes the project build fail, we ignore it
 Cargo.lock
 test/fixtures/
+
+*.pem
+*.key

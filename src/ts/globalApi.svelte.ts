@@ -14,7 +14,7 @@ import { hasher } from "./parser/parser.svelte";
 import { characterURLImport, hubURL } from "./characterCards";
 import { defaultJailbreak, defaultMainPrompt, oldJailbreak, oldMainPrompt } from "./storage/defaultPrompts";
 import { decodeRisuSave, encodeRisuSaveLegacy, findDangerousChatOps, normalizeJSON, RisuSaveEncoder, RisuSavePatcher, type toSaveType } from "./storage/risuSave";
-import { isHydrating, saveChatToServer, ensureChatHydrated, chatToStub, classifyChat, convertStubsToPlaceholders } from "./storage/chatStorage";
+import { hydrationJustApplied, isHydrating, saveChatToServer, ensureChatHydrated, chatToStub, classifyChat, convertStubsToPlaceholders } from "./storage/chatStorage";
 import { AutoStorage } from "./storage/autoStorage";
 import {
     ConflictError,
@@ -23,6 +23,8 @@ import {
     type AssetManifestOperation,
     type AssetManifestTuple,
 } from "./storage/nodeStorage";
+import { startChangeStream } from './sync/changeStream';
+import { createChatReconciler } from './sync/chatReconcile';
 import { supportsPatchSync } from "./platform";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
@@ -1802,6 +1804,27 @@ export async function saveDb() {
         editSeq++
         if (changeTracker.chat.some(([c, id]) => c === chaId && id === chatId)) return
         changeTracker.chat.push([chaId, chatId])
+    }
+
+    if (supportsPatchSync && typeof forageStorage.realStorage.openChangeStream === 'function') {
+        const storage = forageStorage.realStorage
+        const clean = () => !saveInFlight && editSeq <= savedEditSeq && get(generationStates).size === 0
+        const stopChanges = startChangeStream({
+            cursor: storage.getStateCursor(),
+            open: (cursor, signal) => storage.openChangeStream(cursor, signal),
+            reconcile: createChatReconciler({
+                characters: () => DBState.db.characters,
+                clean,
+                fetchRemote: (characterId, index, chatId) => storage.fetchRemoteChat(characterId, index, chatId),
+                apply: async (character, index, chat) => {
+                    const key = `${character.chaId}/${chat.id}`
+                    hydrationJustApplied.add(key)
+                    try { character.chats[index] = chat; await tick() }
+                    finally { hydrationJustApplied.delete(key) }
+                },
+            }),
+        })
+        window.addEventListener('pagehide', stopChanges, { once: true })
     }
 
     let savetrys = 0

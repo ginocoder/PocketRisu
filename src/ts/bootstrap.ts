@@ -187,9 +187,12 @@ export async function loadData() {
             // the canonical changeChar path so lazy chat hydration, toggles,
             // and chat UI initialization still run normally.
             try {
-                const lastChaId = db.nodeOnlyRestoreLastChat
+                const notificationTarget = new URLSearchParams(location.search);
+                const pushCharacter = notificationTarget.get('character');
+                const pushChat = notificationTarget.get('chat');
+                const lastChaId = pushCharacter || (db.nodeOnlyRestoreLastChat
                     ? localStorage.getItem('risu-last-active-character')
-                    : null
+                    : null)
                 const restoreIndex = lastChaId
                     ? DBState.db.characters.findIndex((char) => char?.chaId === lastChaId)
                     : -1
@@ -197,6 +200,10 @@ export async function loadData() {
                 if (restoreIndex >= 0) {
                     setTimeout(() => {
                         try {
+                            if (pushCharacter && pushChat) {
+                                const chatIndex = DBState.db.characters[restoreIndex].chats.findIndex(c => c.id === pushChat);
+                                if (chatIndex >= 0) DBState.db.characters[restoreIndex].chatPage = chatIndex;
+                            }
                             changeChar(restoreIndex)
 
                         } catch (error) {

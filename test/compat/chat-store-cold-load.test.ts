@@ -276,3 +276,26 @@ describe('writes that replace database.bin', () => {
     expect(await lastMessageOnDisk()).toBe('Message 2 in chat 0 of char 0')
   })
 })
+
+test('a body posted before its metadata survives abrupt restart and later listing', async () => {
+  await coldStart()
+  await postNewChat('unlisted body survived process death')
+  await srv.crashAndRestart()
+  client = await createClient(srv.port, srv.password)
+  await addNewChatEntry()
+  expect(await lastMessage(NEW, 1)).toBe('unlisted body survived process death')
+  expect(await lastMessageOnDisk(NEW)).toBe('unlisted body survived process death')
+  await srv.crashAndRestart()
+  client = await createClient(srv.port, srv.password)
+  expect(await lastMessage(NEW, 1)).toBe('unlisted body survived process death')
+})
+
+test('a full import cannot replay an unlisted body from the replaced history', async () => {
+  await coldStart()
+  await postNewChat('must never cross the import boundary')
+  await coldStart()
+  await srv.crashAndRestart()
+  client = await createClient(srv.port, srv.password)
+  // The replacement data does not list NEW. Its old journal must be gone.
+  expect((await getChat(NEW, 1)).status).not.toBe(200)
+})

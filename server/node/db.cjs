@@ -21,7 +21,9 @@ const db = new Database(dbPath);
 
 // WAL mode: better concurrent read performance, single-writer
 db.pragma('journal_mode = WAL');
-db.pragma('synchronous = NORMAL');
+// FULL sync makes acknowledged journal transactions survive OS/power failure,
+// subject to the filesystem honoring fsync. WAL still permits concurrent reads.
+db.pragma('synchronous = FULL');
 db.pragma('cache_size = -64000');       // 64 MB (default 2 MB) — reduce disk I/O for large blobs
 db.pragma('temp_store = MEMORY');       // keep temp tables in RAM
 db.pragma('busy_timeout = 5000');       // wait up to 5 s on lock contention

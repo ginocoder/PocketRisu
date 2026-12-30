@@ -163,7 +163,7 @@ fs.writeFileSync(
         dependencies,
         // Without this, pnpm 10 blocks dependency build scripts and
         // better-sqlite3's native addon never gets built.
-        pnpm: { onlyBuiltDependencies: appPkg.pnpm?.onlyBuiltDependencies },
+        pnpm: { onlyBuiltDependencies: appPkg.pnpm?.onlyBuiltDependencies, overrides: appPkg.pnpm?.overrides },
     }, null, 2) + '\n',
 );
 

@@ -4,10 +4,12 @@
     import { DBState } from 'src/ts/stores.svelte';
     import NotificationToggle from './Display/NotificationToggle.svelte';
     import SoundGroup from './Sound/SoundGroup.svelte';
+    import WebPushSettings from './Display/WebPushSettings.svelte';
     import SoundSetting from './Sound/SoundSetting.svelte';
 </script>
 
 <SettingPage title={language.soundAndNotification}>
+    <WebPushSettings />
     <SoundGroup title={language.groupBrowserNotification}>
         <NotificationToggle />
     </SoundGroup>

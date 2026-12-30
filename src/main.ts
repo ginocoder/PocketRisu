@@ -14,6 +14,11 @@ window.addEventListener('vite:preloadError', (event) => {
     alert("The server has been updated or the network connection has been lost. Please refresh the page.");
 });
 
+// Register without requesting notification permission. Subscription remains an
+// explicit settings action and no private API responses are cached by sw.js.
+if (window.isSecureContext && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+}
 preLoadCheck()
 let app = mount(App, {
     target: document.getElementById("app"),

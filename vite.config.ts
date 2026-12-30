@@ -35,7 +35,7 @@ export default defineConfig(({command, mode}) => {
     clearScreen: false,
     // tauri expects a fixed port, fail if that port is not available
     server: {
-      host: '0.0.0.0', // listen on all addresses
+      host: '127.0.0.1', // development stays private unless explicitly overridden via CLI
       port: 5174,
       strictPort: true,
       // hmr: false,

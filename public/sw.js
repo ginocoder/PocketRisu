@@ -131,3 +131,30 @@ async function registerCache(urlr, buffer, noContentType = false){
         "done": true
     }))
 }
+// Web Push only displays an already-persisted message. No silent inference.
+self.addEventListener('push', event => {
+    let data = {};
+    try { data = event.data?.json() || {}; } catch {}
+    const target = new URL(typeof data.url === 'string' ? data.url : '/', self.location.origin);
+    const url = target.origin === self.location.origin ? target.pathname + target.search : '/';
+    event.waitUntil(self.registration.showNotification(String(data.title || 'PocketRisu').slice(0, 80), {
+        body: String(data.body || 'New character message').slice(0, 200),
+        tag: typeof data.tag === 'string' ? data.tag.slice(0, 80) : 'pocketrisu-message',
+        data: { url }, icon: '/logo_256.png',
+    }));
+});
+self.addEventListener('notificationclick', event => {
+    event.notification.close();
+    event.waitUntil((async () => {
+        const target = new URL(event.notification.data?.url || '/', self.location.origin);
+        if (target.origin !== self.location.origin) return;
+        const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const client of windows) {
+            if (new URL(client.url).origin !== self.location.origin) continue;
+            await client.navigate(target.href);
+            await client.focus();
+            return;
+        }
+        await self.clients.openWindow(target.href);
+    })());
+});

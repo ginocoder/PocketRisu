@@ -279,6 +279,16 @@ export type AssetManifestOperation =
     | { type: 'replace'; index: number; item: AssetManifestTuple }
 
 export class NodeStorage{
+    private chatRevisions = new Map<string, string>()
+    private rememberChatRevision(chaId: string, chatId: string, response: Response) {
+        const revision = response.headers.get('x-chat-revision')
+        if (revision) this.chatRevisions.set(JSON.stringify([chaId, chatId]), revision)
+    }
+    private chatRevisionHeaders(chaId: string, chatId: string): Record<string, string> {
+        const revision = this.chatRevisions.get(JSON.stringify([chaId, chatId]))
+        return revision ? { 'x-chat-revision': revision } : {}
+    }
+
     private static readonly BULK_WRITE_CLIENT_BATCH = 20
 
     // Cross-device single-writer lock identity. Persisted in sessionStorage so
@@ -621,6 +631,19 @@ export class NodeStorage{
         this._lastDbWriteDiagnostics = null
         return diagnostics
     }
+    /** A remote refresh must not advance the write precondition until applied. */
+    async fetchRemoteChat(chaId: string, chatIndex: number, chatId: string) {
+        const response = await this.authFetch(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, { headers: { 'x-chat-id': chatId } })
+        if (response.status === 404) return null
+        if (!response.ok) throw Error('Remote chat refresh failed')
+        const chat = normalizeChat(await decodeRisuSave(new Uint8Array(await response.arrayBuffer())))
+        return { chat, accept: () => this.rememberChatRevision(chaId, chatId, response) }
+    }
+    private _stateCursor: string | null = null
+    getStateCursor(): string | null { return this._stateCursor }
+    openChangeStream(cursor: string | null, signal: AbortSignal): Promise<Response> {
+        return this.authFetch('/api/changes' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), { signal })
+    }
     async getItem(key:string):Promise<Buffer> {
         const headers: Record<string, string> = {
             'file-path': Buffer.from(key, 'utf-8').toString('hex')
@@ -631,7 +654,9 @@ export class NodeStorage{
             throw await this.storageRequestError('getItem', da)
         }
 
+        if (key === 'database/database.bin') this._stateCursor = da.headers.get('x-state-cursor')
         // Capture ETag for database.bin
+        if (key === 'database/database.bin') this._stateCursor = da.headers.get('x-state-cursor')
         const etag = da.headers.get('x-db-etag')
         if (etag) {
             this._lastDbEtag = etag
@@ -1362,6 +1387,7 @@ export class NodeStorage{
         })
         if (da.status === 404) return null
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
+        this.rememberChatRevision(chaId, chatId, da)
         const buffer = new Uint8Array(await da.arrayBuffer())
         return normalizeChat(await decodeRisuSave(buffer))
     }
@@ -1382,6 +1408,7 @@ export class NodeStorage{
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
         const deltaHeader = da.headers.get('x-chat-delta-base')
         const deltaBase = deltaHeader !== null && base && Number(deltaHeader) === base.count ? base.count : null
+        this.rememberChatRevision(chaId, chatId, da)
         const buffer = new Uint8Array(await da.arrayBuffer())
         return { chat: normalizeChat(await decodeRisuSave(buffer)), deltaBase }
     }
@@ -1397,6 +1424,7 @@ export class NodeStorage{
         const headers: Record<string, string> = {
             'content-type': 'application/octet-stream',
             'x-chat-id': chatId,
+            ...this.chatRevisionHeaders(chaId, chatId),
         }
         if (base) {
             headers['x-chat-base-count'] = String(base.count)
@@ -1413,7 +1441,8 @@ export class NodeStorage{
             const body = await da.json().catch(() => ({})) as { code?: string }
             if (body?.code === 'CHAT_DELTA_BASE_MISMATCH') return 'base-mismatch'
         }
-        if (da.status < 200 || da.status >= 300) throw new Error(`saveChatContent error: ${da.status}`)
+        if (da.status < 200 || da.status >= 300) throw new Error(`Chat save rejected (${da.status}); reload to resolve newer server changes. Your local edit has not been saved.`)
+        this.rememberChatRevision(chaId, chatId, da)
         return 'ok'
     }
 
@@ -1424,10 +1453,12 @@ export class NodeStorage{
             headers: {
                 'content-type': 'application/octet-stream',
                 'x-chat-id': chatId,
+                ...this.chatRevisionHeaders(chaId, chatId),
             },
             body: encoded,
         })
-        if (da.status < 200 || da.status >= 300) throw new Error(`saveChatContent error: ${da.status}`)
+        if (da.status < 200 || da.status >= 300) throw new Error(`Chat save rejected (${da.status}); reload to resolve newer server changes. Your local edit has not been saved.`)
+        this.rememberChatRevision(chaId, chatId, da)
     }
 
     // ── Character archive (deactivate / activate) — see src/ts/characterArchive.ts ──

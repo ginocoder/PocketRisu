@@ -4,16 +4,17 @@
   "private": true,
   "dependencies": {
     "better-sqlite3": "12.9.0",
-    "compression": "1.8.1",
+    "compression": "1.8.2",
     "compression-streams-polyfill": "0.1.7",
     "express": "4.22.1",
     "express-rate-limit": "8.3.1",
     "fast-json-patch": "3.1.1",
-    "fflate": "0.8.2",
+    "fflate": "0.8.3",
     "msgpackr": "1.11.9",
     "node-html-parser": "6.1.13",
     "wasm-vips": "0.0.17",
-    "ws": "8.18.3"
+    "web-push": "4.0.0",
+    "ws": "8.21.0"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
@@ -24,6 +25,12 @@
       "msgpackr-extract",
       "onnxruntime-node",
       "protobufjs"
-    ]
+    ],
+    "overrides": {
+      "proxy-addr": "2.0.8",
+      "body-parser": "1.20.9",
+      "qs": "6.16.1",
+      "ip-address": "10.7.4"
+    }
   }
 }

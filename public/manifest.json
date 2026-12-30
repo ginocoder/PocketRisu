@@ -34,9 +34,15 @@
         {
             "action": "/",
             "accept": {
-                "application/octet-stream": [".charx", ".risup", ".risum"]
+                "application/octet-stream": [
+                    ".charx",
+                    ".risup",
+                    ".risum"
+                ]
             }
         }
-    ]
-      
+    ],
+    "id": "/",
+    "scope": "/",
+    "background_color": "#111827"
 }

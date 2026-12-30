@@ -55,6 +55,35 @@ beforeAll(async () => {
 afterAll(async () => { await srv?.cleanup() })
 
 describe('chat delta sync', () => {
+  test('revision guard rejects a stale complete save after another accepted writer', async () => {
+    const a = await client.fetch(URL_, { headers: { 'x-chat-id': CHAT } })
+    const revision = a.headers.get('x-chat-revision')!
+    expect(revision).toMatch(/^[a-f0-9]{64}$/)
+    const stale = await utils.decodeRisuSave(Buffer.from(await a.arrayBuffer())) as any
+    const current = { ...stale, note: 'newer accepted edit' }
+    const accepted = await post(current, { 'x-chat-revision': revision })
+    expect(accepted.status).toBe(200)
+    expect(accepted.headers.get('x-chat-revision')).not.toBe(revision)
+    const rejected = await post({ ...stale, note: 'stale edit' }, { 'x-chat-revision': revision })
+    expect(rejected.status).toBe(409)
+    expect((await rejected.json()).code).toBe('CHAT_REVISION_CONFLICT')
+    expect((await get()).chat.note).toBe('newer accepted edit')
+  })
+  test('acknowledged chat and memory survive abrupt death before snapshot debounce', async () => {
+    const { chat } = await get()
+    const next = { ...chat, note: 'crash-survival', hypaV3Data: { summaries: [{ text: 'synthetic memory', memo: 'm1' }] } }
+    expect((await post(next)).status).toBe(200)
+    await srv.crashAndRestart()
+    client = await createClient(srv.port, srv.password)
+    const recovered = (await get()).chat
+    expect(recovered.note).toBe('crash-survival')
+    expect(recovered.message).toEqual(chat.message)
+    expect(recovered.hypaV3Data).toEqual(next.hypaV3Data)
+    // Recovery remains stable through a second process lifetime.
+    await srv.crashAndRestart()
+    client = await createClient(srv.port, srv.password)
+    expect((await get()).chat.hypaV3Data).toEqual(next.hypaV3Data)
+  })
   test('a GET without a base is the full chat, unchanged from before', async () => {
     const { chat, delta } = await get()
     expect(chat.message).toHaveLength(50)

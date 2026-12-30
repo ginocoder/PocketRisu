@@ -4,3 +4,11 @@ save
 .github
 .claude
 dist
+.local-dev
+backups
+test/fixtures
+.env
+.env.*
+!.env.example
+**/*.pem
+**/*.key
