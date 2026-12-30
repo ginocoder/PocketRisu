@@ -166,7 +166,12 @@ export function __resetInlayStorageForTest(): void {
 // ── NodeInlayStorage ──
 
 class NodeInlayStorage {
-    private nodeStorage = new NodeStorage()
+    private fallbackStorage: NodeStorage | null = null
+    private get nodeStorage(): NodeStorage {
+        // Reuse the initialized session's accepted root cursor. A fresh auxiliary
+        // NodeStorage has no epoch and is correctly rejected by the server guard.
+        return forageStorage.realStorage ?? (this.fallbackStorage ??= new NodeStorage())
+    }
 
     private serverKey(id: string): string {
         return `${INLAY_PREFIX}${id}`
@@ -269,7 +274,12 @@ class NodeInlayStorage {
 // ── NodeInlayInfoStorage ──
 
 class NodeInlayInfoStorage {
-    private nodeStorage = new NodeStorage()
+    private fallbackStorage: NodeStorage | null = null
+    private get nodeStorage(): NodeStorage {
+        // Reuse the initialized session's accepted root cursor. A fresh auxiliary
+        // NodeStorage has no epoch and is correctly rejected by the server guard.
+        return forageStorage.realStorage ?? (this.fallbackStorage ??= new NodeStorage())
+    }
 
     private serverKey(id: string): string {
         return `${INLAY_INFO_PREFIX}${id}`

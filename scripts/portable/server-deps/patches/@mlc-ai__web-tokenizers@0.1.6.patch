@@ -1,0 +1,13 @@
+diff --git a/package.json b/package.json
+index 99ab111..f0b1111 100644
+--- a/package.json
++++ b/package.json
+@@ -4,7 +4,7 @@
+   "description": "",
+   "main": "lib/index.js",
+   "types": "lib/index.d.ts",
+-  "type": "module",
++  "type": "commonjs",
+   "scripts": {
+     "build": "./build.sh; rollup -c",
+     "lint": "npx eslint ."

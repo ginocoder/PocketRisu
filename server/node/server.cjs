@@ -2206,6 +2206,10 @@ function checkActiveSession(req, res, { allowDuringAccountImport = false, change
         res.status(423).json({ error: 'A RisuAI account import is in progress', code: 'ACCOUNT_IMPORT_ACTIVE' })
         return false
     }
+    if (changesData && process.env.POCKETRISU_HEADLESS_ENABLED === 'true' && kvGetUpdatedAt('database/database.bin') !== null && req.headers['x-state-epoch'] !== changeFeed.cursor().epoch) {
+        res.status(409).json({ error: 'Server state changed; reload before saving', code: 'STORE_EPOCH_CONFLICT' });
+        return false;
+    }
     const clientSessionId = req.headers['x-session-id']
     // The client attaches x-user-active only when a real user gesture happened
     // recently — automatic writes (boot housekeeping, flush-on-hide) carry no
@@ -3979,9 +3983,80 @@ app.delete('/proxy-stream-jobs/:jobId', async (req, res) => {
 const { createModelJobs } = require('./model-jobs.cjs');
 const modelJobs = createModelJobs({ saveDir: savePath, logger });
 modelJobs.registerRoutes(app, { auth: checkProxyAuth });
-require('./image-observations.cjs').registerImageObservations(app, { db: sqliteDb, auth: checkAuth });
+const visionService = require('./image-observations.cjs').registerImageObservations(app, { db: sqliteDb, auth: checkAuth, activeSession: checkActiveSession, configFile: path.join(savePath, '__vision_config.json') });
+const chatActivity = require('./chat-activity.cjs').createChatActivity(sqliteDb, process.env.POCKETRISU_HEADLESS_ENABLED === 'true');
+chatActivity.register(app, checkAuth);
 const pushService = require('./web-push.cjs').registerPush(app, { db: sqliteDb, auth: checkAuth });
 require('./change-feed.cjs').registerChangeFeed(app, { feed: changeFeed, auth: checkAuth });
+
+function headlessRevision(characterId, chatId) {
+    return chatRevision({ vision: visionService.revision(), epoch: changeFeed.cursor().epoch, database: dbCache[DB_HEX_KEY], chat: fullChatStore.get(characterId)?.get(chatId) });
+}
+const headlessStore = {
+        discoveryTarget: characterId => queueStorageOperation(async () => {
+            if (!await loadDbCacheIfMissing()) return null;
+            const character = dbCache[DB_HEX_KEY]?.characters?.find(character => character.chaId === characterId);
+            return character?.chats?.[character.chatPage || 0]?.id || null;
+        }),
+        prepare: job => queueStorageOperation(async () => {
+            if (!sessionLock.isIdle() || importInProgress || risuAccountImport.isBlocking() || chatActivity.isActive(job.character_id, job.chat_id, true)) throw Error('CHAT_BUSY');
+            if (!await loadDbCacheIfMissing()) throw Error('HEADLESS_CHAT_MISSING');
+            await ensureChatStore();
+            const source = fullChatStore.get(job.character_id)?.get(job.chat_id);
+            if (!source || source._stub || isColdStorageChat(source)) throw Error('HEADLESS_UNSUPPORTED:unhydrated-chat');
+            const revision = headlessRevision(job.character_id, job.chat_id);
+            // Only the target chat enters the job. Keep other card metadata for
+            // name/persona references, without copying unrelated private histories.
+            const snapshot = { ...dbCache[DB_HEX_KEY], characters: dbCache[DB_HEX_KEY].characters.map(character => ({
+                ...character, chatPage: 0, chats: character.chaId === job.character_id ? [source] : [],
+            })) };
+            return { revision, database: structuredClone(normalizeJSON(snapshot)) };
+        }),
+        commit: ({ job, result, operationId, markCommitted, validateState }) => queueStorageOperation(async () => {
+            if (!sessionLock.isIdle() || importInProgress || risuAccountImport.isBlocking() || chatActivity.isActive(job.character_id, job.chat_id, true)) throw Error('CHAT_BUSY');
+            if (!await loadDbCacheIfMissing()) throw Error('CHAT_REVISION_CONFLICT');
+            if (headlessRevision(job.character_id, job.chat_id) !== job.revision) throw Error('CHAT_REVISION_CONFLICT');
+            if (result.chat?.id !== job.chat_id || !Array.isArray(result.messages) || !result.messages.length) throw Error('INVALID_GENERATION');
+            const next = structuredClone(normalizeJSON(hydrateDatabaseForDisk(dbCache[DB_HEX_KEY])));
+            const character = next.characters.find(character => character.chaId === job.character_id);
+            const index = character?.chats.findIndex(chat => chat.id === job.chat_id) ?? -1;
+            if (index < 0) throw Error('CHAT_REVISION_CONFLICT');
+            character.chats[index] = result.chat;
+            character.chats[index].lastDate = result.messages.at(-1).time;
+            next.globalChatVariables = result.globalChatVariables ?? next.globalChatVariables;
+            const encoded = Buffer.from(encodeRisuSaveLegacy(next));
+            sqliteDb.transaction(() => {
+                if (validateState) validateState();
+                else if (sqliteDb.prepare('SELECT state FROM character_jobs WHERE id = ?').get(operationId)?.state !== 'prepared') throw Error('CHAT_REVISION_CONFLICT');
+                chatWriteJournal.checkpoint(next, () => kvSet('database/database.bin', encoded));
+                // Epoch invalidation covers old full-root writers and survives
+                // process restart, unlike the in-memory device lock alone.
+                changeFeed.reset();
+                changeFeed.record({ characterId: job.character_id, chatId: job.chat_id });
+                for (const message of result.messages) pushService.enqueue({ messageId: message.chatId,
+                    characterId: job.character_id, chatId: job.chat_id, title: character.name, text: message.data });
+                markCommitted();
+            })();
+            initChatStore(next);
+            dbCache[DB_HEX_KEY] = normalizeJSON(stripDatabaseForClient(next, { reconcileManifests: true }));
+            dbEtag = null;
+            clearPersistFailure();
+            try { createBackupAndRotate(); } catch { logger.warn('[CharacterJobs] Snapshot rotation failed after committed message'); }
+        }),
+    };
+const headlessService = require('./headless-service.cjs').registerHeadlessService(app, {
+    db: sqliteDb, auth: checkAuth, activeSession: checkActiveSession, kvGet, kvSet, vision: visionService,
+    getInlayAsset: async id => {
+        if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(id)) throw Error('HEADLESS_UNSUPPORTED:attachment-id');
+        const payload = await readInlayAssetPayload(id);
+        if (!payload) throw Error('HEADLESS_UNSUPPORTED:missing-attachment');
+        return JSON.parse(payload.toString('utf8'));
+    },
+    store: headlessStore,
+});
+const proactiveService = require('./proactive-service.cjs').registerProactivity(app, { db: sqliteDb, auth: checkAuth, activeSession: checkActiveSession, headless: headlessService, activity: chatActivity });
+
+
 
 // app.get('/api/password', async(req, res)=> {
 //     if(password === ''){
@@ -6690,7 +6765,7 @@ function clearMessagingWork() {
     chatWriteJournal.clear();
     // Pending work belongs to the replaced chat snapshot. Never replay it
     // against imported/restored histories, even when character IDs match.
-    for (const table of ['push_outbox', 'proactive_events', 'proactive_leases']) {
+    for (const table of ['routine_suggestions', 'push_outbox', 'proactive_settings', 'proactive_decisions', 'proactive_events', 'proactive_leases', 'character_jobs', 'chat_activity']) {
         if (sqliteDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) {
             sqliteDb.prepare(`DELETE FROM ${table}`).run();
         }

@@ -42,6 +42,7 @@ jobs:
             server/
             package.json
             pnpm-lock.yaml
+            patches/
             update.sh
           retention-days: 1
 
@@ -105,7 +106,7 @@ jobs:
             exit 1
           fi
           mkdir server-deps
-          cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
+          cp -R scripts/portable/server-deps/. server-deps/
           cd server-deps
           echo "node-linker=hoisted" > .npmrc
           pnpm install --prod --frozen-lockfile

@@ -1,3 +1,5 @@
+import { scheduleStreamingFrame } from './streamingFrame';
+import type { PipelineDiagnosticEvent, DiagnosticOutcome } from './requestDiagnostics';
 // The existing full character pipeline with per-instance platform adapters.
 // No separate server prompt or fake user message is introduced here.
 import { get } from 'svelte/store';
@@ -43,6 +45,7 @@ export interface CharacterPipelineRuntime {
     parseChatML: typeof import('../parser/chatML').parseChatML;
     loadLoreBookV3Prompt: typeof import('./lorebook.svelte').loadLoreBookV3Prompt;
     findCharacterbyId: typeof import('../util').findCharacterbyId;
+    findCharacterNameById?: (id:string) => string;
     getAuthorNoteDefaultText: typeof import('../util').getAuthorNoteDefaultText;
     getPersonaPrompt: typeof import('../util').getPersonaPrompt;
     getUserName: typeof import('../util').getUserName;
@@ -104,7 +107,9 @@ export interface CharacterPipelineRuntime {
     snapshot: <T>(value: T) => T;
     log?: (...args: unknown[]) => void;
     reportError?: (...args: unknown[]) => void;
+    diagnose?: (chatKey: string, generationId: string, event: PipelineDiagnosticEvent) => void;
     observeImage?: (data: string) => Promise<string | undefined>;
+    createImageObserver?: (report: (event: PipelineDiagnosticEvent) => void) => (data: string, onWork: () => void, identity?: string) => Promise<string | undefined>;
     notify?: (text: string, characterName: string, elapsedMs: number) => void | Promise<void>;
 }
 
@@ -180,7 +185,7 @@ function promptCbsSources(char:character, chat:Chat):string[] {
 }
 
 async function sendChat(chatProcessIndex = -1,arg:{
-    initiation?: { reason: string; localTime: string; timezone: string },
+    initiation?: { reason: string; localTime: string; timezone: string; intent?: {category: string; topic: string} },
     chatAdditonalTokens?:number,
     signal?:AbortSignal,
     continue?:boolean,
@@ -217,14 +222,14 @@ async function sendChat(chatProcessIndex = -1,arg:{
     }
 
     let isAborted = false
-    let findCharCache:{[key:string]:character} = {}
+    let findCharCache:{[key:string]:Pick<character,'name'>} = {}
     function findCharacterbyIdwithCache(id:string){
         const d = findCharCache[id]
         if(!!d){
             return d
         }
         else{
-            const r = findCharacterbyId(id)
+            const r = runtime.findCharacterNameById ? {name:runtime.findCharacterNameById(id)} : findCharacterbyId(id)
             findCharCache[id] = r
             return r
         }
@@ -314,6 +319,21 @@ async function sendChat(chatProcessIndex = -1,arg:{
     const generationId = v4()
     if (internalAbort) registerAbort(genKey, internalAbort)
     startGeneration(genKey, generationId)
+    // Observability is optional and cannot change prompt, error or send behavior.
+    const diagnose = (event: PipelineDiagnosticEvent) => {
+        try { runtime.diagnose?.(genKey, generationId, event) } catch { /* UI only */ }
+    }
+    let diagnosticOutcome: DiagnosticOutcome = 'failed'
+    function completeDiagnostic(): true {
+        diagnosticOutcome = (arg.preview || arg.previewPrompt) ? 'preview' : 'completed'
+        return true
+    }
+    diagnose({ type: 'start' })
+    const diagnosticAbort = () => diagnose({ type: 'stop-requested' })
+    abortSignal.addEventListener('abort', diagnosticAbort, { once: true })
+    if (abortSignal.aborted) diagnosticAbort()
+    try {
+    const observeImage = runtime.createImageObserver?.(diagnose) ?? runtime.observeImage
     // Resumable-send tombstone (pendingSends.ts): registered BEFORE the
     // pipeline so a tab death anywhere in it (translate → memory → request)
     // leaves the marker; cleared on every conclude path. Previews never
@@ -618,7 +638,9 @@ async function sendChat(chatProcessIndex = -1,arg:{
 
     }
 
+    diagnose({ type: 'stage', stage: 'lore' })
     const lorepmt = await loadLoreBookV3Prompt()
+    diagnose({ type: 'stage', stage: 'history' })
 
     const positionRegex = /{{position::(.+?)}}/g
     const replaceposition = (text:string):{text:string, replaced:boolean} => {
@@ -1082,8 +1104,24 @@ async function sendChat(chatProcessIndex = -1,arg:{
                     else{
                         let observation: string | undefined
                         try {
-                            observation = await runtime.observeImage?.(String(inlayData.data))
-                        } catch { /* Preserve the existing caption fallback. */ }
+                            let didWork = false
+                            const onWork = () => { didWork = true; diagnose({ type: 'stage', stage: 'vision' }) }
+                            if (!runtime.createImageObserver) onWork()
+                            observation = await observeImage?.(String(inlayData.data), onWork, inlayName)
+                            diagnose({ type: 'image', reused: !didWork })
+                        } catch (error) {
+                            if (observeImage) {
+                                if (error instanceof Error) {
+                                    const earlier = msg !== ms.at(-1);
+                                    error.message += earlier
+                                        ? ' The image reference is in an earlier message, not the latest message.'
+                                        : ' The image reference is in the latest message.';
+                                }
+                                throw error;
+                            }
+                            /* Preserve fallback for adapters without a configured observer. */
+                        }
+                        diagnose({ type: 'stage', stage: 'history' })
                         if (observation) formatedChat += `[Image observation]\n${observation}\n[/Image observation]`
                         else {
                             const captionResult = await runImageEmbedding(inlayData.data)
@@ -1204,6 +1242,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         setGenerationStage(genKey, 2)
         stageTimings.stage2Start = now()
         log("Current chat's hypaV3 Data: ", currentChat.hypaV3Data)
+        diagnose({ type: 'stage', stage: 'memory' })
         const sp = await hypaMemoryV3(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer)
         if(sp.error){
             // Save new summary
@@ -1244,6 +1283,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         }
     }
 
+    diagnose({ type: 'stage', stage: 'assembling' })
     let biases:[string,number][] = DBState.db.bias.concat(currentChar.bias).map((v) => {
         return [risuChatParser(v[0].replaceAll("\\n","\n").replaceAll("\\r","\r").replaceAll("\\\\","\\"), {chara: currentChar}),v[1]]
     })
@@ -1651,7 +1691,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
     stageTimings.stage3Start = now()
     if(arg.preview){
         previewFormated = formated
-        return true
+        return completeDiagnostic()
     }
 
     // Stopped while an earlier stage was still running (possibly force-released
@@ -1662,6 +1702,8 @@ async function sendChat(chatProcessIndex = -1,arg:{
         return false
     }
 
+    diagnose({ type: 'budget', inputTokens, outputTokens, maxContext: maxContextTokens })
+    diagnose({ type: 'stage', stage: 'request' })
     const req = await requestChatData({
         formated: formated,
         biasString: biases,
@@ -1690,7 +1732,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
 
     if(arg.previewPrompt && req.type === 'success'){
         previewBody = req.result
-        return true
+        return completeDiagnostic()
     }
 
     let result = ''
@@ -1707,6 +1749,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         return false
     }
     else if(req.type === 'streaming'){
+        diagnose({ type: 'stage', stage: 'streaming' })
         const reader = req.result.getReader()
         let msgIndex = DBState.db.characters[selectedChar].chats[selectedChat].message.length
         let prefix = ''
@@ -1739,7 +1782,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         const streamingDisplayFlushDelay = 125
         let pendingStreamingResult: string | null = null
         let streamingFlushTimer: ReturnType<typeof setTimeout> | null = null
-        let streamingFlushFrame: number | null = null
+        let streamingFlushFrame: (() => void) | null = null
         let streamingFlushPromise: Promise<void> | null = null
         let streamingFlushQueued = false
         let streamingFlushError: unknown = null
@@ -1749,7 +1792,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
                 streamingFlushTimer = null
             }
             if(streamingFlushFrame !== null){
-                cancelAnimationFrame(streamingFlushFrame)
+                streamingFlushFrame()
                 streamingFlushFrame = null
             }
         }
@@ -1788,7 +1831,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
             }
             streamingFlushTimer = setTimeout(() => {
                 streamingFlushTimer = null
-                streamingFlushFrame = requestAnimationFrame(() => {
+                streamingFlushFrame = scheduleStreamingFrame(() => {
                     streamingFlushFrame = null
                     void flushStreamingDisplay().catch((error) => {
                         streamingFlushError ??= error
@@ -1816,6 +1859,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
                     throw error
                 }
                 if(readed.value){
+                    diagnose({ type: 'chunk', characters: Object.values(readed.value)[0]?.length ?? 0 })
                     receivedStreamingResult = true
                     lastResponseChunk = readed.value
                     const firstChunkKey = Object.keys(lastResponseChunk)[0]
@@ -1881,6 +1925,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
             return false
         }
 
+        diagnose({ type: 'stage', stage: 'output' })
         DBState.db.characters[selectedChar].chats[selectedChat] = runCurrentChatFunction(DBState.db.characters[selectedChar].chats[selectedChat])
         currentChat = DBState.db.characters[selectedChar].chats[selectedChat]        
         const triggerResult = await runTrigger(currentChar, 'output', {chat:currentChat})
@@ -1916,6 +1961,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         }
     }
     else{
+        diagnose({ type: 'stage', stage: 'output' })
         const msgs = (req.type === 'success') ? [['char',req.result]] as const 
                     : (req.type === 'multiline') ? req.result
                     : []
@@ -2045,6 +2091,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
     if(generationInfo.stageTiming) {
         generationInfo.stageTiming.stage3 = stageTimings.stage3Duration
     }
+    diagnose({ type: 'stage', stage: 'extras' })
     setGenerationStage(genKey, 4)
     stageTimings.stage4Start = now()
 
@@ -2158,7 +2205,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
                 
 
                 if (realChatId) clearPendingSend(realChatId)
-                return true
+                return completeDiagnostic()
             }
 
             function shuffleArray(array:string[]) {
@@ -2221,18 +2268,18 @@ async function sendChat(chatProcessIndex = -1,arg:{
             if(rq.type === 'fail'){
                 if (realChatId) clearPendingSend(realChatId)
                 if(abortSignal.aborted){
-                    return true
+                    return completeDiagnostic()
                 }
                 throwError(rq.result)
-                return true
+                return completeDiagnostic()
             }
             if(rq.type === 'streaming' || rq.type === 'multiline'){
                 if (realChatId) clearPendingSend(realChatId)
                 if(abortSignal.aborted){
-                    return true
+                    return completeDiagnostic()
                 }
                 throwError('Unexpected response type')
-                return true
+                return completeDiagnostic()
             }
             else{
                 emotionList = currentEmotion.map((a) => {
@@ -2274,12 +2321,12 @@ async function sendChat(chatProcessIndex = -1,arg:{
                 } catch (error) {
                     throwError(language.errors.httpError + `${error}`)
                     if (realChatId) clearPendingSend(realChatId)
-                    return true
+                    return completeDiagnostic()
                 }
             }
             
             if (realChatId) clearPendingSend(realChatId)
-            return true
+            return completeDiagnostic()
 
 
         }
@@ -2316,7 +2363,12 @@ async function sendChat(chatProcessIndex = -1,arg:{
     }
 
     if (realChatId) clearPendingSend(realChatId)
-    return true
+    return completeDiagnostic()
+    } finally {
+        abortSignal.removeEventListener('abort', diagnosticAbort)
+        diagnose({ type: 'finish', outcome: abortSignal.aborted ? 'stopped' : diagnosticOutcome })
+    }
+
 }
 
 function systemizeChat(chat:OpenAIChat[]){

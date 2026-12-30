@@ -1,5 +1,6 @@
 import { getCurrentCharacter } from "../../storage/database.svelte";
 import { NodeStorage } from "../../storage/nodeStorage";
+import { forageStorage } from "../../globalApi.svelte";
 
 const INLAY_META_PREFIX = 'inlay_meta/'
 
@@ -11,7 +12,12 @@ export type InlayAssetMeta = {
 }
 
 class NodeInlayMetaStorage {
-    private nodeStorage = new NodeStorage()
+    private fallbackStorage: NodeStorage | null = null
+    private get nodeStorage(): NodeStorage {
+        // Reuse the initialized session's accepted root cursor. A fresh auxiliary
+        // NodeStorage has no epoch and is correctly rejected by the server guard.
+        return forageStorage.realStorage ?? (this.fallbackStorage ??= new NodeStorage())
+    }
 
     private serverKey(id: string): string {
         return `${INLAY_META_PREFIX}${id}`

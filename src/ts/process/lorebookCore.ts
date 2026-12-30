@@ -9,6 +9,7 @@ export interface LorebookRuntime {
     selectedCharID: typeof import('../stores.svelte').selectedCharID;
     tokenize: typeof import('../tokenizer').tokenize;
     risuChatParser: typeof import('../parser/parser.svelte').risuChatParser;
+    findCharacterNameById?: (id:string) => string;
     findCharacterbyId: typeof import('../util').findCharacterbyId;
     pickHashRand: typeof import('../util').pickHashRand;
     getModuleLorebooks: typeof import('./modules').getModuleLorebooks;
@@ -75,7 +76,7 @@ async function loadLoreBookV3Prompt(){
             else{
                 return {
                     source: `message ${i} by char`,
-                    prompt: `\x01{{${msg.name ?? (msg.saying ? runtime.findCharacterbyId(msg.saying)?.name : null) ?? char.name}}}:` + msg.data + '\x01',
+                    prompt: `\x01{{${msg.name ?? (msg.saying ? (runtime.findCharacterNameById ? runtime.findCharacterNameById(msg.saying) : runtime.findCharacterbyId(msg.saying)?.name) : null) ?? char.name}}}:` + msg.data + '\x01',
                     data: msg.data
                 }
             }

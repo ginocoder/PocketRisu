@@ -25,6 +25,7 @@ import {
 } from "./storage/nodeStorage";
 import { startChangeStream } from './sync/changeStream';
 import { createChatReconciler } from './sync/chatReconcile';
+import { createCharacterMetadataWatcher } from './sync/characterMetadata';
 import { supportsPatchSync } from "./platform";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
@@ -843,6 +844,7 @@ export async function saveDb() {
         let didInitBotPresetEffect = false
         let didInitModulesEffect = false
         let didInitPluginsEffect = false
+        const characterMetadataChanged = createCharacterMetadataWatcher()
         let didInitGeneralEffect = false
         let trackedActiveChatKey = ''
 
@@ -973,12 +975,14 @@ export async function saveDb() {
                     changeTracker.character.unshift(DBState.db.characters[selIdState]?.chaId)
                 }
             }
+            const metadataChanged = characterMetadataChanged(DBState.db.characters, selIdState)
             if (!didInitGeneralEffect) {
                 didInitGeneralEffect = true
                 changeTracker.character = []
                 changeTracker.chat = []
                 return
             }
+            if (!metadataChanged) return
             saveTimeoutExecute()
         })
         $effect(() => {

@@ -43,6 +43,9 @@ if (!appRoot || !outDir) {
 
 const BUILTINS = new Set(builtinModules);
 const ENTRIES = ['server/node/server.cjs', 'scripts/updater.cjs'];
+// This bundle has no external dependencies. A post-build graph check verifies
+// that invariant; early dependency-install stages may run before it exists.
+const GENERATED_BUNDLES = new Set(['server/node/headless-generated/character-runtime.cjs']);
 
 function packageName(spec) {
     const parts = spec.split('/');
@@ -73,6 +76,8 @@ function collectExternals(entryFiles) {
             const spec = m[1] ?? m[2];
             if (spec.startsWith('.')) {
                 const resolved = path.resolve(path.dirname(file), spec);
+                const relative = path.relative(path.resolve(appRoot), resolved).split(path.sep).join('/');
+                if (!fs.existsSync(resolved) && GENERATED_BUNDLES.has(relative)) continue;
                 if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
                     console.error(`Unresolvable relative require '${spec}' in ${file}`);
                     process.exit(1);
@@ -141,17 +146,16 @@ for (const name of [...externals].sort()) {
     dependencies[name] = locked[name];
 }
 
-// The app's patchedDependencies patch frontend packages, and the patch files
-// are not shipped next to this manifest. A patch on a server dependency would
-// have to ship too, so that fails loudly instead of installing it unpatched.
-const patched = Object.keys(appPkg.pnpm?.patchedDependencies ?? {});
-const patchedServerDeps = patched.filter((spec) => dependencies[spec.replace(/@[^@]*$/, '')]);
-if (patchedServerDeps.length > 0) {
-    console.error(`Server dependencies are patched (${patchedServerDeps.join(', ')}), which this manifest cannot carry.`);
-    process.exit(1);
-}
-
+// Preserve server dependency patches in portable/Docker installs as well.
+const serverPatches = {};
 fs.mkdirSync(outDir, { recursive: true });
+for (const [spec, source] of Object.entries(appPkg.pnpm?.patchedDependencies ?? {})) {
+    if (!dependencies[spec.replace(/@[^@]*$/, '')]) continue;
+    const relative = 'patches/' + path.basename(source);
+    fs.mkdirSync(path.join(outDir, 'patches'), { recursive: true });
+    fs.copyFileSync(path.resolve(appRoot, source), path.join(outDir, relative));
+    serverPatches[spec] = relative;
+}
 fs.writeFileSync(
     path.join(outDir, 'package.json'),
     JSON.stringify({
@@ -163,7 +167,7 @@ fs.writeFileSync(
         dependencies,
         // Without this, pnpm 10 blocks dependency build scripts and
         // better-sqlite3's native addon never gets built.
-        pnpm: { onlyBuiltDependencies: appPkg.pnpm?.onlyBuiltDependencies, overrides: appPkg.pnpm?.overrides },
+        pnpm: { onlyBuiltDependencies: appPkg.pnpm?.onlyBuiltDependencies, overrides: appPkg.pnpm?.overrides, ...(Object.keys(serverPatches).length ? { patchedDependencies: serverPatches } : {}) },
     }, null, 2) + '\n',
 );
 

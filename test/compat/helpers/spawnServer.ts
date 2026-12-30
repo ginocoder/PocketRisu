@@ -72,7 +72,7 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
     [SERVER_SCRIPT],
     {
       cwd: tempDir,
-      env: { ...process.env, PORT: String(port), NODE_ENV: 'test', ...opts.env },
+      env: { ...process.env, PORT: String(port), NODE_ENV: 'test', POCKETRISU_HOST: '127.0.0.1', ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   )

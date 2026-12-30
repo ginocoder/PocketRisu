@@ -45,10 +45,16 @@ export async function createClient(port: number, password: string): Promise<Risu
   }
 
   const importBackup = async (data: Buffer) => {
+    // Refresh the root epoch before an intentional replacement, just as the
+    // current client must do after server-owned conversation commits.
+    const root = await authFetch('/api/read', { headers: { 'file-path': Buffer.from('database/database.bin').toString('hex') } })
+    const cursor = root.headers.get('x-state-cursor')
+    await root.arrayBuffer()
+    const epochHeaders = cursor ? { 'x-state-epoch': JSON.parse(cursor).epoch } : {}
     // Stage 1: prepare
     const prepRes = await authFetch('/api/backup/import/prepare', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...epochHeaders },
       body: JSON.stringify({ size: data.byteLength }),
     })
     if (!prepRes.ok) {
@@ -62,7 +68,7 @@ export async function createClient(port: number, password: string): Promise<Risu
     // handler streams from the raw request, not req.body.
     const impRes = await authFetch('/api/backup/import', {
       method: 'POST',
-      headers: { 'content-type': 'application/x-risu-backup' },
+      headers: { 'content-type': 'application/x-risu-backup', ...epochHeaders },
       body: new Uint8Array(data),
     })
     return (await impRes.json()) as { ok: boolean; assetsRestored?: number; coldStorageFailed?: number; error?: string }

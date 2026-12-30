@@ -126,7 +126,7 @@ export function createHeadlessCharacter(options: HeadlessCharacterOptions) {
     })
     const lorebooks = createLorebookRuntime({ ...variables, DBState: state, selectedCharID,
         tokenize: async value => (await options.encode(value, mainModel)).length,
-        risuChatParser: cbs.risuChatParser, findCharacterbyId: context.findCharacterbyId,
+        risuChatParser: cbs.risuChatParser, findCharacterbyId: context.findCharacterbyId, findCharacterNameById: context.findCharacterNameById,
         pickHashRand: text.pickHashRand, getModuleLorebooks: modules.getModuleLorebooks, clone, random,
     })
     const { ChatTokenizer } = createChatTokenizer({ encode: options.encode, getDatabase, supportsInlayImage: () => false })

@@ -1,10 +1,16 @@
+import { get } from 'svelte/store'
+import { visionProgress } from './visionProgress'
+import { requestDiagnostics } from './requestDiagnostics'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-const recorded = vi.hoisted(() => ({ requests: [] as any[], image: null as any }))
+let visionVersion = 0
+const versionResponse = (url: unknown) => url === '/api/image-observations/cache-version' ? new Response(JSON.stringify({version: String(visionVersion)})) : null
+const recorded = vi.hoisted(() => ({ requests: [] as any[], image: null as any, images: {} as Record<string, any>, handler: null as null | (() => any) }))
 vi.mock('./request/request', () => ({ requestChatData: async (arg: any, mode = 'model') => {
     recorded.requests.push({ formated: structuredClone(arg.formated), mode, useStreaming: arg.useStreaming, currentCharId: arg.currentChar?.chaId })
+    if (recorded.handler) return await recorded.handler()
     return { type: 'success', result: 'REPLY: yeah, how did the exam go?', model: 'deepseek-ai/DeepSeek-V3.2' }
 } }))
-vi.mock('./files/inlays', async importOriginal => ({ ...await importOriginal<any>(), getInlayAsset: async () => recorded.image }))
+vi.mock('./files/inlays', async importOriginal => ({ ...await importOriginal<any>(), getInlayAsset: async (id: string) => recorded.images[id] ?? recorded.image }))
 vi.mock('./modules', async importOriginal => ({ ...await importOriginal<any>(), moduleUpdate: () => {} }))
 vi.mock('../tokenizer', async importOriginal => {
     const actual = await importOriginal<any>()
@@ -27,7 +33,8 @@ beforeEach(() => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('Network disabled in synthetic pipeline tests'))
     vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-18T18:00:00Z'))
     vi.spyOn(console, 'log').mockImplementation(() => {})
-    generationStates.set(new Map()); recorded.requests = []; recorded.image = null
+    visionVersion++
+    generationStates.set(new Map()); recorded.requests = []; recorded.image = null; recorded.images = {}; recorded.handler = null; requestDiagnostics.set(new Map())
     setDatabase({ characters: [], aiModel: 'xcustom:::synthetic-deepseek', maxContext: 16000, maxResponse: 1024,
         mainPrompt: 'Preserve {{char}} and their informal texting style.', jailbreak: '', additionalPrompt: '', globalNote: '', descriptionPrefix: '',
         username: 'Alex', notification: false, ttsAutoSpeech: false, requestLogEnabled: false,
@@ -44,9 +51,37 @@ beforeEach(() => {
     ] }
     getDatabase().characters.push(char); selectedCharID.set(0)
 })
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); generationStates.set(new Map()) })
+afterEach(() => { expect(get(visionProgress).size).toBe(0); vi.useRealTimers(); vi.restoreAllMocks(); generationStates.set(new Map()) })
 
 describe('normal character pipeline baseline with synthetic data', () => {
+    it('reports live waiting, stream progress and completion without changing the reply', async () => {
+        let release: (value: any) => void
+        recorded.handler = () => new Promise(resolve => { release = resolve })
+        const pending = sendChat()
+        await vi.waitFor(() => expect(get(requestDiagnostics).get('chat')?.stages.at(-1)?.stage).toBe('request'))
+        expect(get(requestDiagnostics).get('chat')?.outcome).toBeUndefined()
+        release!({ type: 'streaming', result: new ReadableStream({ start(controller) {
+            controller.enqueue({ '0': 'REPLY: hey' }); controller.enqueue({ '0': 'REPLY: hey nerd' }); controller.close()
+        } }) })
+        expect(await pending).toBe(true)
+        const trace = get(requestDiagnostics).get('chat')!
+        expect(trace).toMatchObject({ outcome: 'completed', chunks: 2, characters: 15, budget: { maxContext: 16000 } })
+        expect(trace.stages.map(stage => stage.stage)).toEqual(['preparing', 'lore', 'history', 'assembling', 'request', 'streaming', 'output', 'extras'])
+        expect(getDatabase().characters[0].chats[0].message.at(-1)?.data).toBe('hey nerd')
+        expect(JSON.stringify(trace)).not.toContain('hey nerd')
+        expect(JSON.stringify(trace)).not.toContain('My exam')
+    })
+    it('closes diagnostics on provider exceptions and an explicitly stopped send', async () => {
+        recorded.handler = () => { throw Error('SECRET provider body') }
+        await expect(sendChat()).rejects.toThrow('SECRET')
+        expect(get(requestDiagnostics).get('chat')?.outcome).toBe('failed')
+        expect(JSON.stringify(get(requestDiagnostics).get('chat'))).not.toContain('SECRET')
+        generationStates.set(new Map())
+        const controller = new AbortController()
+        recorded.handler = () => { controller.abort(); return { type: 'fail', result: 'Stopped' } }
+        expect(await sendChat(-1, { signal: controller.signal })).toBe(false)
+        expect(get(requestDiagnostics).get('chat')?.outcome).toBe('stopped')
+    })
     it('preserves card, examples, prompt order and output regex in an ordinary reply', async () => {
         expect(await sendChat()).toBe(true)
         expect(recorded.requests).toMatchSnapshot()
@@ -64,6 +99,7 @@ describe('normal character pipeline baseline with synthetic data', () => {
         expect(await sendChat()).toBe(true)
         expect(recorded.requests).toMatchSnapshot()
         expect(chat.hypaV3Data.summaries[0].tags).toEqual(['exam'])
+        expect(get(requestDiagnostics).get('chat')?.stages.some(stage => stage.stage === 'memory')).toBe(true)
     })
     it('feeds factual vision observations into the ordinary DeepSeek reply pipeline', async () => {
         const db = getDatabase(); const chat = db.characters[0].chats[0]
@@ -72,6 +108,7 @@ describe('normal character pipeline baseline with synthetic data', () => {
         chat.message.at(-1).data = 'look at this {{inlay::fixture-image}}'
         vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
         vi.mocked(fetch).mockImplementation(async (url, init) => {
+            const version = versionResponse(url); if (version) return version
             if (url !== '/api/image-observations') throw Error('Unexpected network request')
             expect(JSON.parse(String(init.body)).data).toBe(recorded.image.data)
             return new Response(JSON.stringify({ observation: 'A spruce house with a creeper near the entrance.', cached: false }), { headers: { 'content-type': 'application/json' } })
@@ -82,6 +119,110 @@ describe('normal character pipeline baseline with synthetic data', () => {
         expect(request.formated.flatMap(message => message.multimodals || [])).toEqual([])
         expect(db.aiModel).toBe('xcustom:::synthetic-deepseek')
         expect(getDatabase().characters[0].chats[0].message.at(-1).data).toBe('yeah, how did the exam go?')
+    })
+
+    it('surfaces configured vision failures instead of silently substituting a caption', async () => {
+        const chat = getDatabase().characters[0].chats[0]
+        recorded.image = { type: 'image', data: 'data:image/png;base64,fixture', width: 1, height: 1 }
+        chat.message.at(-1).data = 'look {{inlay::fixture-image}}'
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        vi.mocked(fetch).mockImplementation(async url => versionResponse(url) ?? new Response(JSON.stringify({ code: 'VISION_PROVIDER_HTTP_401' }), { status: 502 }))
+        await expect(sendChat()).rejects.toMatchObject({ name: 'VISION_OBSERVER_FAILED', message: expect.stringContaining('VISION_PROVIDER_HTTP_401') })
+        expect(recorded.requests).toHaveLength(0)
+        expect(get(requestDiagnostics).get('chat')).toMatchObject({outcome: 'failed', stages: expect.arrayContaining([{stage: 'vision', tick: expect.any(Number), endedTick: expect.any(Number)}])})
+    })
+
+    it('stops when auxiliary vision is disabled instead of using the local captioner', async () => {
+        const chat = getDatabase().characters[0].chats[0]
+        recorded.image = { type: 'image', data: 'data:image/png;base64,fixture', width: 1, height: 1 }
+        chat.message.at(-1).data = 'look {{inlay::fixture-image}}'
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        vi.mocked(fetch).mockImplementation(async url => versionResponse(url) ?? new Response(JSON.stringify({ code: 'VISION_DISABLED' }), { status: 503 }))
+        await expect(sendChat()).rejects.toMatchObject({ name: 'VISION_OBSERVER_FAILED' })
+        expect(recorded.requests).toHaveLength(0)
+    })
+
+    it('identifies an invalid historical image during a text-only follow-up', async () => {
+        const chat = getDatabase().characters[0].chats[0]
+        chat.message[0].data += ' {{inlayed::older-image}}'
+        recorded.image = { type: 'image', data: 'data:image/gif;base64,fixture', width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        vi.mocked(fetch).mockImplementation(async url => versionResponse(url) ?? new Response(JSON.stringify({ code: 'INVALID_IMAGE', imageReason: 'unsupported-format-or-data-uri' }), { status: 400 }))
+        await expect(sendChat()).rejects.toMatchObject({ message: expect.stringContaining('earlier message') })
+        expect(recorded.requests).toHaveLength(0)
+    })
+
+    it('recognizes historical inlayed markers without rewriting stored chat text', async () => {
+        const chat = getDatabase().characters[0].chats[0]
+        chat.message[0].data += ' {{inlayed::synthetic-old-image}}'
+        const original = chat.message[0].data
+        recorded.image = { type: 'image', data: 'data:image/png;base64,fixture', width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        vi.mocked(fetch).mockImplementation(async url => versionResponse(url) ?? new Response(JSON.stringify({ observation: 'A synthetic spruce house.', cached: true }), { status: 200 }))
+        expect(await sendChat()).toBe(true)
+        expect(JSON.stringify(recorded.requests)).toContain('[Image observation]')
+        expect(JSON.stringify(recorded.requests)).toContain('A synthetic spruce house.')
+        expect(chat.message[0].data).toBe(original)
+        expect(chat.message[0].data).not.toContain('[Image observation]')
+        generationStates.set(new Map())
+        vi.mocked(fetch).mockClear()
+        expect(await sendChat()).toBe(true)
+        expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/image-observations')).toHaveLength(0)
+        expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/image-observations/cache-version')).toHaveLength(1)
+        expect(JSON.stringify(recorded.requests.at(-1))).toContain('A synthetic spruce house.')
+        expect(get(requestDiagnostics).get('chat')?.imagesReused).toBe(1)
+        expect(get(requestDiagnostics).get('chat')?.stages.some(row => row.stage === 'vision')).toBe(false)
+    })
+
+    it('resolves three historical images once and reuses all three on consecutive text-only turns', async () => {
+        const chat = getDatabase().characters[0].chats[0]
+        const ids = ['image-one', 'image-two', 'image-three']
+        chat.message[0].data += ids.map(id => ' {{inlayed::' + id + '}}').join('')
+        const original = chat.message[0].data
+        for (const id of ids) recorded.images[id] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-' + id), width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        vi.mocked(fetch).mockImplementation(async (url, init) => {
+            const version = versionResponse(url); if (version) return version
+            if (url !== '/api/image-observations') throw Error('Unexpected request')
+            const image = JSON.parse(String(init.body)).data
+            const id = ids.find(id => recorded.images[id].data === image)
+            expect(id).toBeDefined()
+            return new Response(JSON.stringify({ observation: 'Observation for ' + id, cached: true }))
+        })
+        expect(await sendChat()).toBe(true)
+        const cold = get(requestDiagnostics).get('chat')!
+        expect(cold.imagesRequested).toBe(3)
+        expect(cold.stages.filter(row => row.stage === 'vision')).toHaveLength(3)
+        generationStates.set(new Map()); vi.mocked(fetch).mockClear()
+        chat.message.push({ role: 'user', data: 'A text-only follow-up.', time: Date.now(), chatId: 'follow-up' })
+        expect(await sendChat()).toBe(true)
+        const warm = get(requestDiagnostics).get('chat')!
+        expect(warm.imagesReused).toBe(3)
+        expect(warm.imagesRequested ?? 0).toBe(0)
+        expect(warm.stages.filter(row => row.stage === 'vision')).toHaveLength(0)
+        expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/image-observations/cache-version')).toHaveLength(1)
+        expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/image-observations')).toHaveLength(0)
+        for (const id of ids) expect(JSON.stringify(recorded.requests.at(-1))).toContain('Observation for ' + id)
+        expect(chat.message[0].data).toBe(original)
+    })
+
+    it('keeps a chat-scoped progress indicator active only while observing an image', async () => {
+        const chat = getDatabase().characters[0].chats[0]
+        chat.message.at(-1).data += ' {{inlay::synthetic-image}}'
+        recorded.image = { type: 'image', data: 'data:image/png;base64,fixture', width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        let finish: (response: Response) => void
+        vi.mocked(fetch).mockImplementation(async url => {
+            if (url === '/api/chat-activity') return new Response('{}');
+            const version = versionResponse(url); if (version) return version
+            if (url !== '/api/image-observations') throw Error('Unexpected request');
+            return new Promise(resolve => { finish = resolve });
+        })
+        const running = sendChat()
+        await vi.waitFor(() => expect(get(visionProgress).has(JSON.stringify(['character','chat']))).toBe(true))
+        finish!(new Response(JSON.stringify({ observation: 'A synthetic house.' })))
+        expect(await running).toBe(true)
+        expect(get(visionProgress).size).toBe(0)
     })
 
 })

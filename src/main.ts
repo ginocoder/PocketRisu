@@ -1,4 +1,5 @@
 import "./ts/polyfill";
+import { initChatActivity } from './ts/sync/chatActivity';
 import "core-js/actual"
 import "./ts/log-capture"
 import "./ts/storage/database.svelte"
@@ -26,6 +27,7 @@ let app = mount(App, {
 loadData()
 initHotkey()
 initScrollbarAutoHide()
+initChatActivity()
 document.getElementById('preloading').remove()
 
 export default app;

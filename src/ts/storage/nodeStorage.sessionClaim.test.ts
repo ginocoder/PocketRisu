@@ -31,6 +31,20 @@ describe('NodeStorage writer lock claim', () => {
         vi.restoreAllMocks()
     })
 
+    test('background settings writes carry the same writer identity as chat saves', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 201 }))
+        const storage = new NodeStorage(fetchMock as any)
+        vi.spyOn(storage as any, 'checkAuth').mockResolvedValue(undefined)
+        vi.spyOn(storage, 'createAuth').mockResolvedValue('synthetic-token')
+        window.dispatchEvent(new Event('pointerdown'))
+        await storage.requestProactivity('/character/events', { method: 'POST', body: '{}' })
+        const [url, init] = fetchMock.mock.calls[0]
+        expect(url).toBe('/api/proactivity/character/events')
+        expect(init.headers.get('x-session-id')).toBe(storage.getSessionId())
+        expect(init.headers.get('risu-auth')).toBe('synthetic-token')
+        expect(init.headers.get('x-user-active')).toBe('1')
+    })
+
     test('claims for a new id the reload boots with, keeping this page on its old one', async () => {
         const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }))
         vi.stubGlobal('fetch', fetchMock)

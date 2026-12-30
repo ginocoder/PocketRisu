@@ -13,6 +13,7 @@ export interface CharacterRequestRuntime {
     runTrigger: typeof import('../triggers').runTrigger;
     sleep: typeof import('../../util').sleep;
     requestChatDataMain: typeof import('./request').requestChatDataMain;
+    onAttempt?: (generationId?: string) => void;
     clone: <T>(value: T) => T;
     log?: (...args: unknown[]) => void;
     warn?: (...args: unknown[]) => void;
@@ -83,6 +84,9 @@ async function requestChatData(arg:requestDataArgument, model:ModelModeExtended,
             }
             
     
+            if (model === 'model') {
+                try { runtime.onAttempt?.(arg.chatId) } catch { /* Diagnostics cannot affect inference. */ }
+            }
             da = await runtime.requestChatDataMain({
                 ...arg,
                 staticModel: fallBackModels[fallbackIndex],

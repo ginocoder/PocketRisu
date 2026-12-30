@@ -1,3 +1,4 @@
+import { traceDiagnosticRequest } from '../../requestDiagnostics';
 import { language } from "src/lang"
 import { notifyError } from "src/ts/alert";
 import { getDatabase } from "src/ts/storage/database.svelte"
@@ -25,8 +26,8 @@ const providerRuntime = createOpenAIRequests({
     get strongBan() { return strongBan; },
     get tokenizeNum() { return tokenizeNum; },
     get getFreeOpenRouterModels() { return getFreeOpenRouterModels; },
-    get fetchNative() { return fetchNative; },
-    get globalFetch() { return globalFetch; },
+    fetchNative: (url, options) => traceDiagnosticRequest(options?.chatId, 'headers', () => fetchNative(url, options), result => result.status),
+    globalFetch: (url, options) => traceDiagnosticRequest(options?.chatId, 'body', () => globalFetch(url, options), result => result.status),
     get textifyReadableStream() { return textifyReadableStream; },
     get isLocalNetworkUrl() { return isLocalNetworkUrl; },
     get simplifySchema() { return simplifySchema; },

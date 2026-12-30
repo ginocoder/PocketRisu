@@ -1,3 +1,4 @@
+import { recordRequestAttempt } from '../requestDiagnostics';
 import { prepareClassicRequest } from './classicPreparationCore';
 import { Ollama } from 'ollama/dist/browser.mjs';
 import { language } from "../../../lang";
@@ -153,6 +154,7 @@ const characterRequests = createCharacterRequests({
     get runTrigger() { return runTrigger; },
     get sleep() { return sleep; },
     get requestChatDataMain() { return requestChatDataMain; },
+    onAttempt: recordRequestAttempt,
     clone: value => safeStructuredClone(value), log: (...args) => console.log(...args), warn: (...args) => console.warn(...args), reportError: (...args) => console.error(...args),
 });
 export const { requestChatData, reformater } = characterRequests;

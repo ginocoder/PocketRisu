@@ -1,3 +1,6 @@
+import { createImageObservationCache } from './imageObservationCache';
+import { recordPipelineDiagnostic } from './requestDiagnostics';
+import { beginVisionObservation } from './visionProgress';
 import { beginBrowserGenerationActivity } from '../sync/chatActivity';
 import { get } from "svelte/store";
 import { type character, type MessageGenerationInfo, type Chat, type MessagePresetInfo, changeToPreset, setCurrentChat, type Message, normalizeChat, type StreamingDisplayOptimizationMode } from "../storage/database.svelte";
@@ -64,6 +67,14 @@ async function notifyBrowser(result: string, characterName: string, elapsedMs: n
         }
     } catch {}
 }
+const imageObservationCache = createImageObservationCache(async () => {
+    const response = await fetch('/api/image-observations/cache-version', {
+        cache: 'no-store', signal: AbortSignal.timeout(15000), headers: { 'risu-auth': await forageStorage.createAuth() },
+    });
+    const result = await response.json();
+    if (!response.ok || typeof result.version !== 'string' || !result.version) throw Error('VISION_CACHE_VERSION_UNAVAILABLE');
+    return result.version;
+});
 let browserPipeline: ReturnType<typeof createCharacterPipeline>;
 function browserRuntime() {
     return browserPipeline ??= createCharacterPipeline({
@@ -136,17 +147,38 @@ function browserRuntime() {
         get startGeneration() { return startGeneration; },
         get clearPendingSend() { return clearPendingSend; },
         get registerPendingSend() { return registerPendingSend; },
+        diagnose: recordPipelineDiagnostic,
         now: () => Date.now(), random: () => Math.random(),
         clone: value => safeStructuredClone(value),
         snapshot: value => $state.snapshot(value) as typeof value,
         log: (...args) => console.log(...args), reportError: (...args) => console.error(...args),
         notify: notifyBrowser,
-        observeImage: async data => {
-            const response = await fetch('/api/image-observations', {
-                method: 'POST', headers: { 'content-type': 'application/json', 'risu-auth': await forageStorage.createAuth() },
-                body: JSON.stringify({ data }),
+        createImageObserver: report => {
+            const observe = imageObservationCache.beginTurn(value => report({type: 'image-cache', value}));
+            return (data, onWork, identity) => observe(data, async () => {
+                onWork();
+                const character = DBState.db.characters[get(selectedCharID)];
+                const finishObservation = beginVisionObservation(JSON.stringify([character?.chaId, character?.chats[character.chatPage]?.id]));
+                try {
+                const response = await fetch('/api/image-observations', {
+                    method: 'POST', headers: { 'content-type': 'application/json', 'risu-auth': await forageStorage.createAuth() },
+                    body: JSON.stringify({ data }),
             });
-            return response.ok ? (await response.json()).observation : undefined;
+            const result = await response.json().catch(() => ({}));
+            if (response.ok && typeof result.observation === 'string' && result.observation.trim()) return result.observation;
+            const message = result.code === 'VISION_DISABLED'
+                ? 'Auxiliary vision is not configured in this server process. Set POCKETRISU_VISION_ENDPOINT and POCKETRISU_VISION_MODEL before starting it.'
+                : 'Auxiliary vision failed (' + (result.code || response.status) + ').';
+            notifyError(message + ' Image processing stopped; no fallback caption was used.', { source: 'vision' });
+            const details = ['providerCode', 'providerType', 'retryAfter', 'imageReason'].flatMap(key => {
+                const value = result[key];
+                return typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(value) ? [key + '=' + value] : [];
+            }).join(', ');
+            const error = new Error(message + (details ? ' ' + details + '.' : '') + ' No fallback caption was used.');
+            error.name = 'VISION_OBSERVER_FAILED';
+            throw error;
+            } finally { finishObservation(); }
+            }, identity);
         },
     });
 }

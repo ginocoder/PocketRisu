@@ -10,10 +10,18 @@ overrides:
   qs: 6.16.1
   ip-address: 10.7.4
 
+patchedDependencies:
+  '@mlc-ai/web-tokenizers@0.1.6':
+    hash: a50e11f6fc8f026c9c17440cd5c28fa24c82d8c9d0ad85bccd89a6efb181a4b6
+    path: patches/@mlc-ai__web-tokenizers@0.1.6.patch
+
 importers:
 
   .:
     dependencies:
+      '@mlc-ai/web-tokenizers':
+        specifier: 0.1.6
+        version: 0.1.6(patch_hash=a50e11f6fc8f026c9c17440cd5c28fa24c82d8c9d0ad85bccd89a6efb181a4b6)
       better-sqlite3:
         specifier: 12.9.0
         version: 12.9.0
@@ -52,6 +60,9 @@ importers:
         version: 8.21.0
 
 packages:
+
+  '@mlc-ai/web-tokenizers@0.1.6':
+    resolution: {integrity: sha512-A5GSqUSnMjDkPoXBFFtbbW3F/qygCixuwbi7/EUMzcpgwFOAhD9vSZZBchK3IpC0c6TKlcDqAYDYp8vpb8/4vA==}
 
   '@msgpackr-extract/msgpackr-extract-darwin-arm64@3.0.4':
     resolution: {integrity: sha512-LCkGo6JDfaBhgST7UpPWgNgLINpcpabaHfyz5OBx75nUYxBsaEPxjnyNjWpeb/xBup/682QnBfRBy2/LvPutZQ==}
@@ -631,6 +642,8 @@ packages:
         optional: true
 
 snapshots:
+
+  '@mlc-ai/web-tokenizers@0.1.6(patch_hash=a50e11f6fc8f026c9c17440cd5c28fa24c82d8c9d0ad85bccd89a6efb181a4b6)': {}
 
   '@msgpackr-extract/msgpackr-extract-darwin-arm64@3.0.4':
     optional: true

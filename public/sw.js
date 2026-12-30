@@ -143,17 +143,36 @@ self.addEventListener('push', event => {
         data: { url }, icon: '/logo_256.png',
     }));
 });
+// New workers can handle clicks without waiting for every old tab to close.
+self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+function routeOpenClient(client, target) {
+    return new Promise(resolve => {
+        const channel = new MessageChannel();
+        const finish = handled => { clearTimeout(timer); channel.port1.close(); resolve(handled); };
+        const timer = setTimeout(() => finish(false), 2000);
+        channel.port1.onmessage = event => finish(event.data?.handled === true);
+        try { client.postMessage({ type:'POCKETRISU_OPEN_CHAT', url:target.pathname + target.search }, [channel.port2]); }
+        catch { finish(false); }
+    });
+}
 self.addEventListener('notificationclick', event => {
     event.notification.close();
     event.waitUntil((async () => {
-        const target = new URL(event.notification.data?.url || '/', self.location.origin);
+        let target;
+        try { target = new URL(event.notification.data?.url || '/', self.location.origin); } catch { return; }
         if (target.origin !== self.location.origin) return;
-        const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        const windows = (await self.clients.matchAll({ type:'window', includeUncontrolled:true }))
+            .filter(client => new URL(client.url).origin === self.location.origin)
+            .sort((a,b) => Number(!!b.focused) - Number(!!a.focused));
         for (const client of windows) {
-            if (new URL(client.url).origin !== self.location.origin) continue;
-            await client.navigate(target.href);
-            await client.focus();
-            return;
+            // Resume the existing app first. Reloading/navigating first can stall
+            // in a suspended iOS window and would discard in-memory UI state.
+            let focused=false;
+            try { await client.focus(); focused=true; } catch {}
+            if (await routeOpenClient(client,target)) { if(focused)return; break; }
+            // Older pages have no message listener; retain cold-URL navigation.
+            try { const navigated=await client.navigate(target.href); if(navigated){await navigated.focus();return;} } catch {}
         }
         await self.clients.openWindow(target.href);
     })());

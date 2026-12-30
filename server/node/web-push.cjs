@@ -20,6 +20,13 @@ function validateSubscription(input) {
     return { endpoint, keys };
 }
 
+// Notification previews are plain text; chat rendering may visually hide the
+// model's line indentation. Normalize only this derived delivery payload.
+function notificationPreview(text) {
+    return String(text || '').replace(/\r\n?/g, '\n')
+        .split('\n').map(line => line.replace(/^[^\S\r\n]+/, '')).join('\n').trim().slice(0, 200);
+}
+
 function createPushService({ db, send, now = Date.now }) {
     db.exec(`CREATE TABLE IF NOT EXISTS push_devices (
         id TEXT PRIMARY KEY, subscription TEXT NOT NULL, preview INTEGER NOT NULL DEFAULT 0,
@@ -29,6 +36,9 @@ function createPushService({ db, send, now = Date.now }) {
         attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL,
         state TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY(message_id, device_id)
     )`);
+    if (!db.prepare('PRAGMA table_info(push_outbox)').all().some(column => column.name === 'created_at')) {
+        db.exec('ALTER TABLE push_outbox ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0');
+    }
     const devices = () => db.prepare('SELECT id, preview, updated_at FROM push_devices').all();
     function remove(id) {
         db.transaction(() => {
@@ -53,12 +63,12 @@ function createPushService({ db, send, now = Date.now }) {
         for (const device of devices()) {
             const payload = {
                 title: device.preview ? String(title || 'PocketRisu').slice(0, 80) : 'PocketRisu',
-                body: device.preview ? String(text || '').slice(0, 200) : 'New character message',
+                body: device.preview ? notificationPreview(text) : 'New character message',
                 tag: createHash('sha256').update(messageId).digest('hex'),
                 url: '/?character=' + encodeURIComponent(characterId) + '&chat=' + encodeURIComponent(chatId),
             };
-            db.prepare('INSERT OR IGNORE INTO push_outbox(message_id, device_id, payload, next_at) VALUES (?, ?, ?, ?)')
-                .run(messageId, device.id, JSON.stringify(payload), now());
+            db.prepare('INSERT OR IGNORE INTO push_outbox(message_id, device_id, payload, next_at, created_at) VALUES (?, ?, ?, ?, ?)')
+                .run(messageId, device.id, JSON.stringify(payload), now(), now());
         }
     }
     let draining = false;
@@ -66,6 +76,8 @@ function createPushService({ db, send, now = Date.now }) {
         if (draining) return;
         draining = true;
         try {
+            // Do not burst stale Lock Screen messages after an extended outage.
+            db.prepare("UPDATE push_outbox SET state = 'failed', payload = '{}' WHERE state IN ('pending', 'sending') AND created_at <= ?").run(now() - 3600_000);
             const due = db.prepare(`SELECT o.*, d.subscription FROM push_outbox o JOIN push_devices d ON d.id = o.device_id
                 WHERE o.state IN ('pending', 'sending') AND o.next_at <= ? LIMIT 20`).all(now());
             for (const item of due) {

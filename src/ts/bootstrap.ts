@@ -1,3 +1,7 @@
+import { installNotificationNavigation } from './pwa/notificationNavigation';
+import { doingChat } from './process/index.svelte';
+import { changeChatTo } from './globalApi.svelte';
+import { settingsOpen, MobileGUIStack } from './stores.svelte';
 import { migrateLegacyTrash } from "./characterArchive";
 import { changeFullscreen, checkNullish } from "./util"
 import { v4 as uuidv4 } from 'uuid';
@@ -36,8 +40,25 @@ import { isChatStub, purgeUnsupportedGroupChats } from "./storage/database.svelt
 /**
  * Loads the application data.
  */
+let notificationNavigationInstalled=false
+let notificationNavigationReady=false
 export async function loadData() {
+    if (!notificationNavigationInstalled && 'serviceWorker' in navigator) {
+        installNotificationNavigation(target=>{
+            if (!notificationNavigationReady || !get(loadedStore) || get(doingChat)) return null
+            const index=DBState.db.characters.findIndex(character=>character.chaId===target.characterId)
+            const char=DBState.db.characters[index]
+            if (!char || !char.chats.some(chat=>chat.id===target.chatId)) return false
+            changeChar(index)
+            changeChatTo(target.chatId)
+            settingsOpen.set(false)
+            MobileGUIStack.set(1)
+            return true
+        })
+        notificationNavigationInstalled=true
+    }
     const loaded = get(loadedStore)
+    if (loaded) notificationNavigationReady=true
     if (!loaded) {
         try {
             applyEarlyLanguage()
@@ -208,10 +229,10 @@ export async function loadData() {
 
                         } catch (error) {
                             console.warn('[MobileResume] restore failed:', error)
-                        }
+                        } finally { notificationNavigationReady=true }
                     }, 100)
-                }
-            } catch { /* best effort only */ }
+                } else notificationNavigationReady=true
+            } catch { notificationNavigationReady=true /* best effort only */ }
 
             startObserveDom()
             assignIds()

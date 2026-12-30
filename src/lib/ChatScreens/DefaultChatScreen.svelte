@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { visionProgress } from "src/ts/process/visionProgress";
     import { getActiveHypaV3Preset } from "src/ts/process/memory/memoryPresets";
 
     import Suggestion from './Suggestion.svelte';
@@ -10,6 +11,7 @@
     import { selectedCharID, PlaygroundStore, createSimpleCharacter, hypaV3ModalOpen, ScrollToMessageStore, additionalChatMenu, additionalFloatingActionButtons, chatDeselected, chatPanelStore, alertStore, holdChatEditorOverlay } from "../../ts/stores.svelte";
     import { tick, untrack } from 'svelte';
     import Chat from "./Chat.svelte";
+    import RequestDiagnostics from "./RequestDiagnostics.svelte";
     import { getAdditionalChatLoadPages, getInitialChatLoadPages } from 'src/ts/chatLoadPages';
     import { type Chat as ChatData, type Message, loadTogglesFromChat } from "../../ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
@@ -945,6 +947,9 @@ import { isMobile } from 'src/ts/platform'
 
 
 <div class="w-full h-full relative" style={customStyle}>
+    {#key currentChatGenKey()}
+        <RequestDiagnostics chatKey={currentChatGenKey()} />
+    {/key}
     
     {#if DBState.db.nodeOnlyScrollButtonType !== 'off' && currentChat.length > 0}
         <div
@@ -1231,6 +1236,9 @@ import { isMobile } from 'src/ts/platform'
                     <Maximize2 size={18} />
                 </button>
 
+                {#if $visionProgress.has(JSON.stringify([currentCharacter?.chaId, currentChatSlot?.id]))}
+                    <span role="status" aria-live="polite" class="text-xs opacity-70">Looking at the image…</span>
+                {/if}
                 {#if currentChatGenerating || doingChatInputTranslate}
                     <button
                             aria-labelledby="cancel"

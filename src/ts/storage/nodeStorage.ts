@@ -330,6 +330,13 @@ export class NodeStorage{
         return token
     }
 
+    requestVisionConfig(init: RequestInit = {}) { return this.authFetch('/api/image-observations/config', init) }
+
+    requestProactivity(path: string, init: RequestInit = {}) {
+        if (path && !path.startsWith('/')) throw Error('Invalid background settings path')
+        return this.authFetch('/api/proactivity' + path, init)
+    }
+
     getSessionId(): string {
         return NodeStorage.sessionId
     }

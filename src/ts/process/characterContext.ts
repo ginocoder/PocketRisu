@@ -61,6 +61,12 @@ function findCharacterbyId(id:string) {
     return unknown
 }
 
+// Speaker attribution needs a label, not a fabricated character card. Match the
+// browser's missing-character label without invoking its blank-card UI factory.
+function findCharacterNameById(id:string) {
+    return runtime.getDatabase().characters.find(char => char.chaId === id)?.name ?? 'Unknown Character'
+}
+
 function getAuthorNoteDefaultText(){
     const db = runtime.getDatabase()
     const template = db.promptTemplate
@@ -78,5 +84,5 @@ function getAuthorNoteDefaultText(){
 }
 
 
-return { checkPersonaBinded, getUserName, getUserIcon, getPersonaPrompt, findCharacterbyId, getAuthorNoteDefaultText };
+return { checkPersonaBinded, getUserName, getUserIcon, getPersonaPrompt, findCharacterbyId, findCharacterNameById, getAuthorNoteDefaultText };
 }

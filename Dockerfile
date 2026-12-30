@@ -8,6 +8,7 @@ ENV PATH="$PNPM_HOME:$PATH"
 COPY package.json .
 COPY pnpm-lock.yaml .
 COPY .npmrc .
+COPY patches ./patches
 
 RUN corepack enable
 RUN corepack install --global pnpm@10.34.1
@@ -29,7 +30,7 @@ COPY scripts/updater.cjs ./scripts/updater.cjs
 RUN node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check \
     && cmp /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json \
     && mkdir server-deps \
-    && cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
+    && cp -R scripts/portable/server-deps/. server-deps/
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store cd server-deps && pnpm install --prod --frozen-lockfile
 
 # ------------------------------------------------------------------------------------------
@@ -39,7 +40,9 @@ COPY . .
 # Install including dev deps
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 ENV NODE_OPTIONS="--max-old-space-size=4096"
-RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm build
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm build \
+    && node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-built \
+    && cmp /tmp/server-deps-built/package.json scripts/portable/server-deps/package.json
 
 # ------------------------------------------------------------------------------------------
 

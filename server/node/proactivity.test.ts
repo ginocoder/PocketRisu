@@ -37,6 +37,31 @@ describe('background proactivity with synthetic generation adapter', () => {
             expect(JSON.parse((f.db.prepare('SELECT body FROM messages').get() as any).body).hypaV3Data).toEqual({ summaries: [] })
         } finally { f.db.close() }
     })
+    it('rejects reusing an operation ID for a different conversation or opportunity', () => {
+        const f = fixture()
+        try {
+            f.service.schedule(f.event)
+            expect(() => f.service.schedule({ ...f.event, chatId: 'another-chat' })).toThrow('EVENT_ID_CONFLICT')
+            expect(() => f.service.schedule({ ...f.event, payload: { description: 'changed' } })).toThrow('EVENT_ID_CONFLICT')
+            expect(f.state().chat_id).toBe('chat')
+        } finally { f.db.close() }
+    })
+    it('keeps the actual provenance cancellation reason and makes no inference call', async () => {
+        const f = fixture({ loadContext: async () => ({ revision: null, cancellationReason: 'superseded-by-new-message' }) })
+        try { f.service.schedule(f.event); await f.service.tick(); expect(f.state()).toMatchObject({status:'cancelled',reason_code:'superseded-by-new-message'}); expect(f.counts()).toEqual({decisions:0,generations:0}) }
+        finally { f.db.close() }
+    })
+    it('explains expiry after cooldown without treating it as inference failure', async () => {
+        const f = fixture()
+        Object.assign(f.context, {lastProactiveAt:f.event.dueAt-1})
+        try {
+            f.service.schedule({...f.event,expiresAt:f.event.dueAt+1000}); await f.service.tick()
+            expect(f.state().reason_code).toBe('cooldown')
+            f.setTime(f.event.dueAt+900001); await f.service.tick()
+            expect(f.state()).toMatchObject({status:'expired',reason_code:'expired-after-cooldown'})
+            expect(f.counts()).toEqual({decisions:0,generations:0})
+        } finally {f.db.close()}
+    })
     it('accepts no-send as a terminal result and never invokes generation', async () => {
         let generated = false
         const f = fixture({ decide: async () => ({ send: false, reason: 'Nothing relevant', priority: 'normal' }), pipeline: { kind: 'shared-character-pipeline', generate: async () => { generated = true } } })
@@ -55,8 +80,21 @@ describe('background proactivity with synthetic generation adapter', () => {
         try {
             f.failCommit(true); f.service.schedule(f.event); await f.service.tick()
             expect(f.state().status).toBe('prepared'); expect(f.db.prepare('SELECT * FROM messages').all()).toHaveLength(0)
-            f.failCommit(false); await createProactivity(f.args).tick()
+            f.failCommit(false); f.setTime(f.event.dueAt + 2001); await createProactivity(f.args).tick()
             expect(f.counts()).toEqual({ decisions: 1, generations: 1 }); expect(f.state().status).toBe('sent')
+        } finally { f.db.close() }
+    })
+    it('backs off and bounds commit retries while retaining the generated checkpoint', async () => {
+        const f = fixture()
+        try {
+            f.failCommit(true); f.service.schedule(f.event); await f.service.tick()
+            const first = f.state(); await f.service.tick()
+            expect(f.state().commit_attempts).toBe(1)
+            for (let n = 0; n < 4; n++) { f.setTime(f.state().due_at + 1); await f.service.tick() }
+            expect(f.state()).toMatchObject({ status: 'commit-failed', commit_attempts: 5 })
+            expect(f.state().checkpoint).toBe(first.checkpoint)
+            f.setTime(f.state().due_at + 1); await f.service.tick()
+            expect(f.counts()).toEqual({ decisions: 1, generations: 1 })
         } finally { f.db.close() }
     })
     it('cancels outdated inference if the user changes the chat', async () => {
@@ -75,8 +113,18 @@ describe('background proactivity with synthetic generation adapter', () => {
     it('will not retry interrupted or failed generation automatically', async () => {
         const f = fixture()
         f.args.pipeline.generate = async () => { throw Error('provider disconnected after possible completion') }
-        try { f.service.schedule(f.event); await f.service.tick(); expect(f.state().status).toBe('uncertain'); await f.service.tick(); expect(f.db.prepare('SELECT * FROM messages').all()).toEqual([]) }
+        try { f.service.schedule(f.event); await f.service.tick(); expect(f.state().status).toBe('uncertain'); expect(f.state().failure_code).toBe('GENERATION_ERROR_UNCLASSIFIED'); await f.service.tick(); expect(f.db.prepare('SELECT * FROM messages').all()).toEqual([]) }
         finally { f.db.close() }
+    })
+    it('never repeats a decision interrupted by a process restart', async () => {
+        const f = fixture()
+        try {
+            f.service.schedule(f.event)
+            f.db.prepare("UPDATE proactive_events SET status = 'deciding' WHERE id = ?").run(f.event.id)
+            await f.service.tick()
+            expect(f.state().status).toBe('uncertain')
+            expect(f.counts()).toEqual({ decisions: 0, generations: 0 })
+        } finally { f.db.close() }
     })
     it('fails closed when the full character pipeline is unavailable or decisions are malformed', async () => {
         for (const options of [{ pipeline: null }, { decide: async () => ({ send: 'yes' }) }]) {
