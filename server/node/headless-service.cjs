@@ -5,9 +5,9 @@ const { createHash } = require('node:crypto');
 function registerHeadlessService(app, { db, auth, activeSession, store, kvGet, kvSet, getInlayAsset, vision, env = process.env }) {
     const enabled = env.POCKETRISU_HEADLESS_ENABLED === 'true';
 
-    const createRuntime = async ({ job, snapshot, initiation, onRequestStart }) => {
+    const createRuntime = async ({ job, snapshot, initiation, onPrompt, onRequestStart }) => {
         let lastFailure = null;
-        const transport = createHeadlessHttp({ allowTestLoopback: env.NODE_ENV === 'test' && env.POCKETRISU_TEST_ALLOW_LOOPBACK_INFERENCE === 'true', onFailure: code => { lastFailure = code; }, onRequestStart });
+        const transport = createHeadlessHttp({ onPrompt, allowTestLoopback: env.NODE_ENV === 'test' && env.POCKETRISU_TEST_ALLOW_LOOPBACK_INFERENCE === 'true', onFailure: code => { lastFailure = code; }, onRequestStart });
         const { createHeadlessCharacter } = require('./headless-generated/character-runtime.cjs');
         const { loadDeepSeekTokenizer } = require('./headless-tokenizer.cjs');
         const tokenizer = await loadDeepSeekTokenizer();

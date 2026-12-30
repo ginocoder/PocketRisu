@@ -4012,7 +4012,7 @@ const headlessStore = {
             })) };
             return { revision, database: structuredClone(normalizeJSON(snapshot)) };
         }),
-        commit: ({ job, result, operationId, markCommitted, validateState }) => queueStorageOperation(async () => {
+        commit: ({ job, result, operationId, markCommitted, validateState, proactive }) => queueStorageOperation(async () => {
             if (!sessionLock.isIdle() || importInProgress || risuAccountImport.isBlocking() || chatActivity.isActive(job.character_id, job.chat_id, true)) throw Error('CHAT_BUSY');
             if (!await loadDbCacheIfMissing()) throw Error('CHAT_REVISION_CONFLICT');
             if (headlessRevision(job.character_id, job.chat_id) !== job.revision) throw Error('CHAT_REVISION_CONFLICT');
@@ -4021,6 +4021,7 @@ const headlessStore = {
             const character = next.characters.find(character => character.chaId === job.character_id);
             const index = character?.chats.findIndex(chat => chat.id === job.chat_id) ?? -1;
             if (index < 0) throw Error('CHAT_REVISION_CONFLICT');
+            if (proactive) require('./outreach-insertion.cjs').stampOutreach(result, Date.now());
             character.chats[index] = result.chat;
             character.chats[index].lastDate = result.messages.at(-1).time;
             next.globalChatVariables = result.globalChatVariables ?? next.globalChatVariables;
@@ -6762,6 +6763,7 @@ function scanHexFilesInDir(dirPath) {
 }
 
 function clearMessagingWork() {
+    proactiveService.clearInspection();
     chatWriteJournal.clear();
     // Pending work belongs to the replaced chat snapshot. Never replay it
     // against imported/restored histories, even when character IDs match.

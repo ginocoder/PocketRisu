@@ -79,3 +79,25 @@ test('shows created/due/decision timestamps, unknown legacy times and preserves 
         expect(body.policy).toMatchObject({outreachProfile:'companion',recontactMinMs:1800000,recontactMaxMs:7200000})
     } finally {await unmount(app);target.remove();mock.request.mockReset()}
 })
+
+test('inspection is opt-in, renders prompt text inertly and clears it on request',async()=>{
+    const path='/c/events/demo/prompts'
+    mock.request.mockImplementation(async(p:string,init:RequestInit={})=>new Response(JSON.stringify(
+        p===path ? init.method==='GET' ? {decision:[{role:'system',content:'<b>private example</b>'}]} : {id:'demo'} :
+        p.endsWith('/events') ? [{id:'demo',status:'pending',payload:'{}'}] : {enabled:true,characters:[]})))
+    const target=document.createElement('div');document.body.append(target)
+    const app=mount(ProactivitySettings,{target})
+    const button=(label:string)=>[...target.querySelectorAll('button')].find(b=>b.textContent===label)!
+    try {
+        await vi.waitFor(()=>expect(button('Capture next attempt')).toBeDefined())
+        expect(mock.request.mock.calls.some(([p])=>p===path)).toBe(false)
+        button('Capture next attempt').click()
+        await vi.waitFor(()=>expect(target.textContent).toContain('Waiting for the next decision'))
+        button('View capture').click()
+        await vi.waitFor(()=>expect(target.textContent).toContain('<b>private example</b>'))
+        expect(target.querySelector('pre b')).toBeNull()
+        button('Clear capture').click()
+        await vi.waitFor(()=>expect(target.textContent).not.toContain('private example'))
+        expect(mock.request.mock.calls.filter(([p])=>p===path).map(([,init])=>init.method)).toEqual(['POST','GET','DELETE'])
+    } finally {await unmount(app);target.remove();mock.request.mockReset()}
+})

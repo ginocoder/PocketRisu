@@ -11,6 +11,8 @@ function localTime(now, timezone) {
 }
 function policyGate(context, policy, now) {
     if (!context || typeof context.active !== 'boolean' || !Number.isFinite(context.lastActivityAt) || context.lastActivityAt < 0) return 'invalid-context';
+    if (context.paused) return 'explicit-no-contact';
+    if (context.holdUntil > now) return 'temporary-hold';
     const local = localTime(now, policy.timezone);
     const quiet = policy.quietStart !== policy.quietEnd && (policy.quietStart < policy.quietEnd
         ? local.hour >= policy.quietStart && local.hour < policy.quietEnd
@@ -139,6 +141,12 @@ function createProactivity({ db, pipeline, decide, loadContext, commit, commitAt
         if (['sent','cancelled','declined','expired','blocked','uncertain','failed'].includes(status)) db.prepare('UPDATE proactive_events SET resolved_at = ? WHERE id = ?').run(now(), id);
         db.prepare("UPDATE proactive_events SET status = ?, reason_code = ?, checkpoint = CASE WHEN ? IN ('cancelled', 'declined', 'expired', 'blocked', 'uncertain', 'failed') THEN NULL ELSE checkpoint END, updated_at = ? WHERE id = ?").run(status, reason, status, now(), id);
     }
+    function defer(event, retry, companion, reason) {
+        if (event.deferrals >= policy.maxDeferrals) { update(event.id, 'blocked', 'deferral-limit'); return; }
+        db.prepare(`UPDATE proactive_events SET status='pending', reason_code=?, due_at=?, expires_at=?,
+            deferrals=deferrals+1, checkpoint=NULL, revision=NULL, commit_attempts=0, updated_at=? WHERE id=?`)
+            .run(reason, retry, companion ? Math.max(event.expires_at, retry+86400000) : event.expires_at, now(), event.id);
+    }
     function cancel(id) { db.prepare("UPDATE proactive_events SET status = 'cancelled', checkpoint = NULL, reason_code = 'cancelled', resolved_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('sent', 'declined', 'expired')").run(now(), now(), id); }
     const eventState = id => db.prepare('SELECT status FROM proactive_events WHERE id = ?').get(id)?.status;
     let running = false;
@@ -169,7 +177,8 @@ function createProactivity({ db, pipeline, decide, loadContext, commit, commitAt
                 try {
                     if (event.expires_at <= now()) {
                         const suppressed = ['availability', 'quiet-hours', 'user-active', 'cooldown', 'daily-limit', 'decision-budget', 'unanswered'].includes(event.reason_code);
-                        update(event.id, 'expired', suppressed ? 'expired-after-' + event.reason_code : 'expired'); continue;
+                        const renewable = event.status==='pending' && JSON.parse(event.payload || '{}').companion && !event.pre_request_retrying;
+                        update(event.id, 'expired', renewable && !suppressed ? 'expired-pending' : suppressed ? 'expired-after-' + event.reason_code : 'expired'); continue;
                     }
                     // A crashed generation has unknown provider completion/cost.
                     // Never automatically generate it again.
@@ -193,11 +202,13 @@ function createProactivity({ db, pipeline, decide, loadContext, commit, commitAt
                     }
                     const companion = policy.outreachProfile === 'companion' && JSON.parse(event.payload || '{}').companion === true;
                     const gate = policyGate(context, policy, now());
+                    if (eventState(event.id) !== event.status) continue;
+                    if (gate === 'explicit-no-contact') { update(event.id,'declined',gate); continue; }
                     if (gate) {
                         // Deterministic suppression costs no inference. Re-evaluate
                         // later, within the original event's expiry window.
                         db.prepare("UPDATE proactive_events SET reason_code = ?, due_at = ?, updated_at = ? WHERE id = ?")
-                            .run(gate, (companion || gate === 'availability') ? policyRetryAt(context, policy, now(), gate) : now() + 15 * 60_000, now(), event.id);
+                            .run(gate, gate === 'temporary-hold' ? context.holdUntil : (companion || gate === 'availability') ? policyRetryAt(context, policy, now(), gate) : now() + 15 * 60_000, now(), event.id);
                         continue;
                     }
                     let result;
@@ -215,9 +226,8 @@ function createProactivity({ db, pipeline, decide, loadContext, commit, commitAt
                         let retry = decision.action === 'defer' ? decision.nextCheckAt : null;
                         if (companion && !decision.send && !['explicit-no-contact','unclassified-skip'].includes(decision.reasonCode) && retry === null) retry = now() + Math.max(15 * 60000, policy.recontactMinMs / 2);
                         if (retry !== null) {
-                            if (retry <= now() + 1000 || retry >= event.expires_at) { update(event.id, 'failed', 'invalid-deferral-time'); continue; }
-                            if (event.deferrals >= policy.maxDeferrals) { update(event.id, 'blocked', 'deferral-limit'); continue; }
-                            db.prepare("UPDATE proactive_events SET status = 'pending', reason_code = 'model-deferred', due_at = ?, deferrals = deferrals + 1, updated_at = ? WHERE id = ?").run(retry, now(), event.id);
+                            if (!Number.isSafeInteger(retry) || retry <= now() + 1000 || (companion ? retry > now() + 7 * 86400000 : retry >= event.expires_at)) { update(event.id, 'failed', 'invalid-deferral-time'); continue; }
+                            defer(event,retry,companion,'model-deferred');
                             continue;
                         }
                         if (!decision.send) { update(event.id, 'declined', 'model-no-send'); continue; }
@@ -245,6 +255,14 @@ function createProactivity({ db, pipeline, decide, loadContext, commit, commitAt
                         const lease = db.prepare('SELECT owner, expires_at FROM proactive_leases WHERE chat_key = ?').get(key);
                         if (lease?.owner !== owner || lease.expires_at <= now()) throw Error('LEASE_LOST');
                     };
+                    // Check processed dialogue, including restored checkpoints,
+                    // before committing any chat, memory, receipt or push work.
+                    if (pipeline.repeated?.({ event, context, result, now:now(), timezone:policy.timezone })) {
+                        validateCommit();
+                        if (companion) defer(event,now()+15*60000,true,'repeated-output');
+                        else update(event.id,'declined','repeated-output');
+                        continue;
+                    }
                     const markSent = () => db.prepare("UPDATE proactive_events SET status = 'sent', reason_code = 'sent', checkpoint = NULL, updated_at = ?, resolved_at = ?, sent_message_ids = ? WHERE id = ?").run(now(), now(), JSON.stringify((result.messages || []).map(message => message.chatId).filter(Boolean)), event.id);
                     const mutation = { event, result, expectedRevision: context.revision, operationId: event.id, now: now(), validateCommit, markSent };
                     if (commitAtomically) await commitAtomically(mutation);

@@ -4,7 +4,10 @@ const { parseDecisionResponse } = require('./decision-response.cjs');
 const { createHeadlessHttp } = require('./headless-http.cjs');
 const { createHash, randomUUID } = require('node:crypto');
 const { discoverOpportunity, opportunitySourceProblem } = require('./outreach-discovery.cjs');
-const { ensureCompanionPlan, interaction, sentMessageIds, topicRepeated } = require('./companion-plans.cjs');
+const { evidence, occasion, contactHistory, generationContext } = require('./outreach-context.cjs');
+const { olderExamples, repeatedContact } = require('./outreach-repetition.cjs');
+const { directive } = require('./contact-timing.cjs');
+const { repeatsQuestion, unansweredEvents, ensureCompanionPlan, interaction, sentMessageIds, topicRepeated } = require('./companion-plans.cjs');
 const { createRoutineSuggestions } = require('./routine-suggestions.cjs');
 const { validateAvailability } = require('./availability.cjs');
 const { outreachClock } = require('./outreach-clock.cjs');
@@ -12,6 +15,7 @@ const { outreachClock } = require('./outreach-clock.cjs');
 function registerProactivity(app, { db, auth, activeSession, headless, activity, env = process.env, now = Date.now }) {
     const enabled = env.POCKETRISU_PROACTIVE_ENABLED === 'true' && env.POCKETRISU_HEADLESS_ENABLED === 'true';
     db.exec('CREATE TABLE IF NOT EXISTS proactive_settings (character_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, policy TEXT NOT NULL)');
+    const inspection = require('./proactive-inspection.cjs').registerPromptInspection(app,{db,auth,activeSession,now});
     const routines = createRoutineSuggestions(db);
     const engines = new Map();
     const hash = value => createHash('sha256').update(value).digest('hex');
@@ -29,9 +33,12 @@ function registerProactivity(app, { db, auth, activeSession, headless, activity,
                 const character = snapshot.database.characters.find(character => character.chaId === event.character_id);
                 const chat = character?.chats.find(chat => chat.id === event.chat_id);
                 const payload = parsePayload(event);
-                const problem = opportunitySourceProblem(chat, payload, sentMessageIds(db, characterId, event.chat_id));
+                const sentIds = sentMessageIds(db, characterId, event.chat_id);
+                const problem = opportunitySourceProblem(chat, payload, sentIds);
                 if (problem) return { revision: null, cancellationReason: problem };
-                const lastUserAt = chat.message.reduce((time, message) => message.role === 'user' ? Math.max(time, Number(message.time) || 0) : time, 0);
+                const user = chat.message.findLast(m=>m.role==='user');
+                const lastUserAt = Number(user?.time) || 0;
+                const cue = user && directive(user, policy.timezone);
                 const sent = db.prepare("SELECT updated_at FROM proactive_events WHERE character_id = ? AND status = 'sent' ORDER BY updated_at DESC").all(characterId);
                 const threshold = now() - 48 * 3600_000;
                 const attempts = db.prepare('SELECT d.id, d.event_id, d.attempted_at FROM proactive_decisions d JOIN proactive_events e ON e.id = d.event_id WHERE e.character_id = ? AND d.attempted_at >= ? AND (d.provider_started IS NULL OR d.provider_started=1) ORDER BY d.id').all(characterId, threshold);
@@ -41,12 +48,13 @@ function registerProactivity(app, { db, auth, activeSession, headless, activity,
                 const currentAttempt = attempts.filter(attempt => attempt.event_id === event.id).at(-1);
                 if (['deciding','generating','prepared'].includes(state) && currentAttempt && localTime(currentAttempt.attempted_at, policy.timezone).day === day) decisionCallsToday--;
                 if (['deciding','generating','prepared'].includes(state) && !currentAttempt && legacy.some(attempt => attempt.id === event.id && localTime(attempt.decision_at, policy.timezone).day === day)) decisionCallsToday--;
-                const completed = payload.companion ? interaction(chat, sentMessageIds(db, characterId, event.chat_id)) : null;
+                const completed = payload.companion ? interaction(chat, sentIds) : null;
                 const daily = sent.filter(event => localTime(event.updated_at, policy.timezone).day === day).length;
-                return { revision: snapshot.revision, active: activity.isActive(characterId), lastActivityAt: completed ? Math.max(lastUserAt, completed.tail.time, payload.completedObservedAt || 0) : lastUserAt,
+                return { revision: snapshot.revision, active: activity.isActive(characterId), lastActivityAt: completed ? Math.max(lastUserAt, completed.tail.time, payload.requestedAt ? 0 : payload.completedObservedAt || 0) : lastUserAt,
                     lastProactiveAt: sent[0]?.updated_at || 0, sentToday: daily, decisionCallsToday,
-                    unanswered: sent.filter(event => event.updated_at > lastUserAt).length,
-                    snapshot, chat, character, recentOutreach: db.prepare("SELECT decision, updated_at FROM proactive_events WHERE character_id = ? AND status = 'sent' AND updated_at >= ? ORDER BY updated_at DESC LIMIT 6").all(characterId, now() - 86400000).flatMap(row => { try { const d = JSON.parse(row.decision); return [{ topic: d.intent?.topic || d.reason, category: d.intent?.category || 'follow-up', sentAt: row.updated_at }]; } catch { return []; } }),
+                    unanswered: unansweredEvents(db,characterId,chat).length,
+                    paused: cue?.kind==='pause', holdUntil: cue?.kind==='temporary-hold' ? cue.at : undefined,
+                    snapshot, chat, character, sentIds, recentOutreach: db.prepare("SELECT decision, updated_at FROM proactive_events WHERE character_id = ? AND chat_id = ? AND status = 'sent' AND updated_at >= ? ORDER BY updated_at DESC LIMIT 6").all(characterId, event.chat_id, now() - 86400000).flatMap(row => { try { const d = JSON.parse(row.decision); return [{ topic: d.intent?.topic || d.reason, category: d.intent?.category || 'follow-up', sentAt: row.updated_at }]; } catch { return []; } }),
                 };
             },
             decide: async ({ event, context, now, timezone, markRequestStarted }) => {
@@ -58,31 +66,49 @@ function registerProactivity(app, { db, auth, activeSession, headless, activity,
                 if (!model?.url || model.tokenizer !== 13) throw Error('HEADLESS_UNSUPPORTED:decision-model');
                 const tokenizer = await loadDeepSeekTokenizer();
                 const payload = parsePayload(event);
-                const words = String(payload.description || '').toLowerCase().split(/\W+/).filter(word => word.length > 3);
+                context.history = contactHistory(context.chat,context.sentIds,now,timezone);
+                const {recent,contacts,linked,older,comparison} = context.history;
+                // Avoid feeding sent DMs back into decision memory ranking.
+                const query = payload.automatic ? recent.filter(m=>!m.proactive && !context.sentIds.has(m.chatId)).slice(-4).map(m=>m.data).join(' ').slice(-512) : payload.description || '';
+                const words = [...new Set(query.toLowerCase().split(/\W+/).filter(word=>word.length>3))].slice(-24);
                 const summaries = context.chat.hypaV3Data?.summaries || [];
-                const ranked = summaries.map((summary, index) => ({ summary, index, score: words.filter(word => summary.text.toLowerCase().includes(word)).length }))
-                    .sort((a, b) => b.score - a.score || b.index - a.index).slice(0, 32).map(item => item.summary.text);
-                const input = { currentTime: outreachClock(now, timezone), scheduledTime: outreachClock(event.due_at, timezone), timezone, opportunity: payload,
-                    contactPermission: payload.companion ? 'Ordinary companion contact is enabled by the owner; urgency is not required.' : 'Conservative follow-up',
-                    preferredWindow: payload.companion ? { start: outreachClock(payload.windowStart, timezone), end: outreachClock(payload.windowEnd, timezone), anchor: outreachClock(payload.anchorAt, timezone), interpretation: payload.anchorKind } : null,
-                    recentOutreach: context.recentOutreach,
-                    character: { examples: payload.companion ? String(context.character.exampleMessage || '').slice(0,4000) : undefined, name: context.character.name, description: context.character.desc, personality: context.character.personality },
-                    recentMessages: context.chat.message.slice(-32).map(message => ({ id: message.chatId, role: message.role, text: message.data, time: message.time, localTime: Number.isFinite(message.time) && message.time > 0 ? outreachClock(message.time, timezone).local : null })),
-                    relevantMemories: ranked, truncated: false,
+                const opportunity = occasion(payload,now,timezone);
+                const sentMemos = new Set([...linked].map(m=>m.chatId).filter(Boolean));
+                const ranked = summaries.map((summary, index) => {
+                    const text = summary.text.toLowerCase();
+                    return { summary, index, score: words.filter(word => text.includes(word)).length };
+                })
+                    .sort((a, b) => b.score - a.score || b.index - a.index).slice(0, 32).map(({summary}) => {
+                        // Some summaries still describe the character as wanting
+                        // to ask a question that the source DM already asked.
+                        const covered = Array.isArray(summary.chatMemos) && summary.chatMemos.some(id=>sentMemos.has(id));
+                        return covered ? '[Historical summary including completed outreach] ' + summary.text : summary.text;
+                    });
+                const input = { currentTime: outreachClock(now, timezone), scheduledTime: outreachClock(event.due_at, timezone), relevantMemories: ranked, truncated: false,
+                    character: { examples: payload.companion ? String(context.character.exampleMessage || '').slice(0,4000) : undefined, name: context.character.name, description: context.character.desc, personality: context.character.personality, scenario: context.character.scenario || undefined },
+                    recentMessages: recent.filter(m=>!linked.has(m)).map(message => ({ id: policy.routineSuggestions ? message.chatId : undefined, text: message.data, ...evidence(message, now, timezone) })),
+                    unanswered:context.unanswered, completedContacts:contacts.length ? contacts : undefined,
+                    priorOutreachToAvoid: opportunity.priority ? undefined : olderExamples(older, [query,...ranked.slice(0,4)].join(' ')),
+                    opportunity,
                 };
                 while (tokenizer.encode(JSON.stringify(input)).length > Math.min(12_000, (context.snapshot.database.maxContext || 16000) - 512)) {
                     input.truncated = true;
-                    if (input.relevantMemories.length) input.relevantMemories.pop();
+                    // Keep the highest-ranked summaries and the repeat evidence
+                    // ahead of low-ranked history when the context is full.
+                    if (input.relevantMemories.length>4) input.relevantMemories.pop();
+                    else if (input.priorOutreachToAvoid?.length) input.priorOutreachToAvoid.pop();
+                    else if (input.relevantMemories.length) input.relevantMemories.pop();
                     else if (input.recentMessages.length > 2) input.recentMessages.shift();
                     else throw Error('DECISION_CONTEXT_TOO_LARGE');
                 }
                 let lastFailure;
-                const transport=createHeadlessHttp({allowTestLoopback:env.NODE_ENV==='test' && env.POCKETRISU_TEST_ALLOW_LOOPBACK_INFERENCE==='true',onFailure:code=>{lastFailure=code},onRequestStart:markRequestStarted});
+                context.capture = inspection.begin(event);
+                const transport=createHeadlessHttp({onPrompt:context.capture?.('decision'),allowTestLoopback:env.NODE_ENV==='test' && env.POCKETRISU_TEST_ALLOW_LOOPBACK_INFERENCE==='true',onFailure:code=>{lastFailure=code},onRequestStart:markRequestStarted});
                 let response;
                 try { response = await transport.globalFetch(model.url, { headers: { authorization: 'Bearer ' + (model.key || '') }, body: {
                     model: model.internalId, temperature: 0, max_tokens: payload.companion ? (policy.routineSuggestions ? 768 : 512) : 256,
                     messages: [
-                        { role: 'system', content: decisionPrompt({companion:payload.companion===true,routines:policy.routineSuggestions}) },
+                        { role: 'system', content: decisionPrompt({companion:payload.companion===true,routines:policy.routineSuggestions,previous:comparison.length>0 || context.unanswered>0}) },
                         { role: 'user', content: JSON.stringify(input) },
                     ],
                 } });
@@ -90,7 +116,8 @@ function registerProactivity(app, { db, auth, activeSession, headless, activity,
                 if (!response.ok) throw Error('PROVIDER_HTTP_' + response.status);
                 if (lastFailure) throw Error(lastFailure);
                 const decision = parseDecisionResponse(response.data,{requireIntent:payload.companion===true});
-                if (payload.companion && (decision?.action === 'send' || decision?.send === true) && topicRepeated(decision.intent, context.recentOutreach)) {
+                if (payload.companion && (decision?.action === 'send' || decision?.send === true) && !input.opportunity.priority &&
+                    (topicRepeated(decision.intent, context.recentOutreach) || repeatsQuestion(decision, contacts) || repeatedContact(decision.intent?.topic, comparison))) {
                     return { action:'defer', nextCheckAt: now + 15 * 60000, reason:'Choose a different topic after a short pause.', reasonCode:'repetition', priority:'normal' };
                 }
                 if (payload.companion && policy.routineSuggestions && db.prepare('SELECT status FROM proactive_events WHERE id=?').get(event.id)?.status === 'deciding') {
@@ -100,12 +127,26 @@ function registerProactivity(app, { db, auth, activeSession, headless, activity,
                 }
                 return decision;
             },
-            pipeline: { kind: 'shared-character-pipeline', generate: ({ event, context, decision, now, timezone, markRequestStarted }) => headless.generate({ job: event, snapshot: context.snapshot, onRequestStart:markRequestStarted,
-                initiation: { ...(decision.intent ? { intent: decision.intent } : {}), reason: decision.normalizations?.includes('reason-missing') ? (parsePayload(event).automatic ? '' : parsePayload(event).description || '') : decision.reason, localTime: new Intl.DateTimeFormat('en-CA', { timeZone: timezone, dateStyle: 'full', timeStyle: 'short' }).format(new Date(now)), timezone },
-            }) },
+            pipeline: {
+                kind: 'shared-character-pipeline',
+                generate: ({ event, context, decision, now, timezone, markRequestStarted }) => headless.generate({
+                    job: event, snapshot: context.snapshot, onPrompt:context.capture?.('generation'), onRequestStart:markRequestStarted,
+                    initiation: generationContext(context.chat,decision,parsePayload(event),now,timezone,context.unanswered,context.history),
+                }),
+                repeated: ({event, context, result, now, timezone}) => {
+                    const payload=parsePayload(event);
+                    if (!payload.automatic || occasion(payload,now,timezone).priority) return false;
+                    // Rebuild on recovery. Only the original snapshot is eligible
+                    // for comparison, never the generated chat awaiting commit.
+                    const {comparison}=context.history || contactHistory(context.chat,context.sentIds,now,timezone);
+                    const parts=(result.messages || []).filter(m=>m.role==='char').map(m=>m.data);
+                    return parts.some(text=>repeatedContact(text,comparison)) ||
+                        (parts.length>1 && repeatedContact(parts.join(' '),comparison));
+                },
+            },
             commitAtomically: ({ event, result, expectedRevision, operationId, validateCommit, markSent }) => headless.store.commit({
                 job: { ...event, revision: expectedRevision }, result, operationId,
-                validateState: validateCommit, markCommitted: markSent,
+                validateState: validateCommit, markCommitted: markSent, proactive: true,
             }),
         });
     }
@@ -253,6 +294,6 @@ function registerProactivity(app, { db, auth, activeSession, headless, activity,
     const interval = env.NODE_ENV === 'test' && env.POCKETRISU_TEST_SCHEDULER_MS ? Math.max(20, Number(env.POCKETRISU_TEST_SCHEDULER_MS) || 60_000) : 60_000;
     const timer = enabled ? setInterval(() => { tick().catch(() => {}); }, interval) : null;
     timer?.unref();
-    return { tick, stop: () => timer && clearInterval(timer) };
+    return { tick, clearInspection:inspection.clear, stop: () => timer && clearInterval(timer) };
 }
 module.exports = { registerProactivity };

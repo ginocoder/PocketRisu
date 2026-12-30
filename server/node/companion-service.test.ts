@@ -18,6 +18,7 @@ async function fixture(limit=3, routines=false, responseMode='normal') {
         if(responseMode==='metadata-variant') {Object.assign(decision,{action:' SEND ',send:'true',priority:'urgent',reasonCode:'provider-extra-label',intent:{category:'check-in',topic:'How the day went'}});delete (decision as any).reason;}
         if(responseMode==='unknown-skip') Object.assign(decision,{action:'skip',reasonCode:'provider-extra-label'});
         if(responseMode==='null-intent') (decision as any).intent=null;
+        if(responseMode==='repeat-ask') Object.assign(decision,{action:'send',reason:'A spontaneous opinion.',intent:{category:'opinion',topic:'Which song would you remove from my karaoke setlist?'}});
         if(responseMode==='alias-intent') Object.assign(decision,{action:'send',reason:'A natural check-in.',intent:{category:'Check_In',topic:'How the day went'}});
         if(routines) (decision as any).routineCandidates=[{sourceMessageId:chat.message.at(-2).chatId,quote:chat.message.at(-2).data,label:'Work',days:[1],start:'09:00',end:'17:00'}];
         if(responseMode==='rate-limit') return new Response(JSON.stringify({error:{message:'private provider payload'}}),{status:429})
@@ -188,4 +189,126 @@ test('clear send with imperfect optional metadata uses the existing response and
 test('unknown optional classification cannot turn an explicit skip into more outreach',async()=>{
     const f=await fixture(3,false,'unknown-skip')
     try {await f.service.tick();f.time(f.event().due_at);await f.service.tick();expect(f.event()).toMatchObject({status:'declined',deferrals:0});expect(JSON.parse(f.event().decision).reasonCode).toBe('unclassified-skip');await f.service.tick();expect(f.counts()).toEqual({decisions:1,generations:0})}finally{f.close()}
+})
+
+test('a hold is free until due and speaker evidence reaches both stages without the decision rationale',async()=>{
+    const f=await fixture()
+    try {
+        f.chat.message.at(-2).data="Don't text me for a little while"
+        f.chat.message.at(-1).data="I'll play chess at 4 PM."
+        await f.service.tick()
+        const p=f.event()
+        f.time(p.due_at-1);await f.service.tick()
+        expect(f.counts().decisions).toBe(0)
+        f.time(p.due_at);await f.service.tick()
+        const input=JSON.parse(f.packet().messages[1].content)
+        expect(input.recentMessages.at(-1)).toMatchObject({speaker:'character',planSubject:'character',minutesAgo:29})
+        expect(input.recentMessages.at(-2)).toMatchObject({speaker:'user',minutesAgo:30})
+        expect(input.opportunity.kind).toBe('temporary-hold')
+        f.time(f.event().due_at);await f.service.tick()
+        const request=f.generation().formated.map((m:any)=>m.content).join(' ')
+        expect(request).toContain('"planSubject":"character"')
+        expect(request).not.toContain('Share an opinion about spruce roofs.')
+        expect(request).toContain('Rin has dry humor')
+        expect(f.event().status).toBe('sent')
+    } finally {f.close()}
+})
+
+test('a new user response releases a reached limit without resetting the daily count',async()=>{
+    const f=await fixture(6,false,'alias-intent')
+    try {
+        await f.service.tick()
+        const due=f.event().due_at
+        f.time(due);await f.service.tick()
+        expect(f.event().status).toBe('sent')
+        f.time(due+7*3600000);await f.service.tick()
+        expect(f.counts().decisions).toBe(1)
+        const snapshot=await f.headless.store.prepare()
+        const chat=snapshot.database.characters[0].chats[0]
+        chat.message.push({role:'user',chatId:'later',data:'hello',time:due+7*3600000},
+            {role:'char',chatId:'answer',data:'hey',time:due+7*3600000})
+        f.headless.store.prepare=async()=>structuredClone(snapshot)
+        await f.service.tick()
+        const fresh=f.db.prepare("SELECT * FROM proactive_events WHERE status='pending'").get() as any
+        f.time(fresh.due_at);await f.service.tick()
+        expect(f.counts().decisions).toBe(2)
+        expect(JSON.parse(f.packet().messages[1].content).unanswered).toBe(0)
+        // Same topic is deferred even though a new reply reset the count.
+        expect(f.counts().generations).toBe(1)
+        expect(f.db.prepare("SELECT count(*) AS n FROM proactive_events WHERE status='sent'").get()).toEqual({n:1})
+    } finally {f.close()}
+})
+
+test('old outreach reaches both requests and a fresh proposal cannot smuggle a repeated DM into storage',async()=>{
+    const f=await fixture(3,false,'alias-intent')
+    try {
+        const text='spruce roofs are underrated'
+        const prior={role:'char',data:text,chatId:'prior',time:f.chat.message.at(-1).time-19*86400000,proactive:true,saying:'character'}
+        f.chat.message.unshift(prior)
+        f.chat.hypaV3Data={summaries:[{text:'Rin wants to talk about roofing.',chatMemos:['prior']}]}
+        await f.service.tick(); f.time(f.event().due_at); await f.service.tick()
+        const input=JSON.parse(f.packet().messages[1].content)
+        expect(input.priorOutreachToAvoid).toMatchObject([{speaker:'character',unanswered:false,text}])
+        expect(input.relevantMemories[0]).toContain('including completed outreach')
+        expect(input.recentMessages.some((m:any)=>m.text===text)).toBe(false)
+        expect(JSON.stringify(f.generation().formated)).toContain('priorOutreachToAvoid')
+        expect(f.event()).toMatchObject({status:'pending',reason_code:'repeated-output',checkpoint:null,deferrals:1,sent_message_ids:null})
+        expect(f.db.prepare('SELECT * FROM history').all()).toHaveLength(0)
+        expect(f.chat.hypaV3Data.summaries[0].text).toBe('Rin wants to talk about roofing.')
+        await f.service.tick()
+        expect(f.counts()).toEqual({decisions:1,generations:1})
+        const generate=f.headless.generate
+        f.headless.generate=async(args:any)=>{
+            const result=await generate(args)
+            result.messages[0].data=result.chat.message.at(-1).data='the moon looks like a chipped plate'
+            return result
+        }
+        f.time(f.event().due_at);await f.service.tick()
+        expect(f.event().status).toBe('sent')
+        expect(f.db.prepare('SELECT * FROM history').all()).toHaveLength(1)
+    } finally { f.close() }
+})
+
+test('a restored duplicate is discarded without inference, and the existing deferral cap still applies',async()=>{
+    const f=await fixture()
+    try {
+        f.chat.message.unshift({role:'char',proactive:true,chatId:'first',data:'a tiny glass planet',time:1})
+        await f.service.tick()
+        const checkpoint=JSON.stringify({messages:[{role:'char',data:'a tiny'},{role:'char',data:'glass planet'}]})
+        const prepare=f.db.prepare("UPDATE proactive_events SET status='prepared',revision='1',checkpoint=?,deferrals=?")
+        prepare.run(checkpoint,0);f.time(f.event().due_at);await f.service.tick()
+        expect(f.event()).toMatchObject({status:'pending',reason_code:'repeated-output',checkpoint:null})
+        prepare.run(checkpoint,3);f.time(f.event().due_at);await f.service.tick()
+        expect(f.event()).toMatchObject({status:'blocked',reason_code:'deferral-limit',checkpoint:null})
+        expect(f.counts()).toEqual({decisions:0,generations:0})
+        expect(f.db.prepare('SELECT * FROM history').all()).toHaveLength(0)
+    } finally { f.close() }
+})
+
+test('a due user request takes precedence even if the generated message repeats',async()=>{
+    const f=await fixture(3,false,'alias-intent')
+    try {
+        f.chat.message.unshift({role:'char',proactive:true,chatId:'first',data:'spruce roofs are underrated',time:1})
+        f.chat.message.at(-2).data='Text me in 30 minutes'
+        await f.service.tick();f.time(f.event().due_at);await f.service.tick()
+        expect(JSON.parse(f.event().payload).anchorKind).toBe('relative-request')
+        expect(f.event().status).toBe('sent')
+        expect(f.counts()).toEqual({decisions:1,generations:1})
+    } finally {f.close()}
+})
+
+test('an old question proposed as a new opinion is deferred before generation even when memory fills the decision budget',async()=>{
+    const f=await fixture(3,false,'repeat-ask')
+    try {
+        f.chat.message.unshift({role:'char',proactive:true,chatId:'old',time:1,
+            data:'if you could delete one song from my karaoke list which one would it be'})
+        f.chat.hypaV3Data={summaries:Array.from({length:32},()=>({text:'ordinary anecdote '.repeat(300),chatMemos:[]}))}
+        await f.service.tick();f.time(f.event().due_at);await f.service.tick()
+        const input=JSON.parse(f.packet().messages[1].content)
+        expect(input.truncated).toBe(true)
+        expect(input.priorOutreachToAvoid[0].text).toContain('karaoke')
+        expect(f.event()).toMatchObject({status:'pending',reason_code:'model-deferred',deferrals:1})
+        expect(JSON.parse(f.event().decision).reasonCode).toBe('repetition')
+        expect(f.counts()).toEqual({decisions:1,generations:0})
+    } finally {f.close()}
 })

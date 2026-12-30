@@ -1,6 +1,6 @@
 // Network is only reached by an explicitly enabled character worker. Provider
 // URLs/keys come from its authenticated stored configuration, never a job body.
-function createHeadlessHttp({ fetchImpl = fetch, allowTestLoopback = false, onFailure = () => {}, onRequestStart = () => {} } = {}) {
+function createHeadlessHttp({ onPrompt, fetchImpl = fetch, allowTestLoopback = false, onFailure = () => {}, onRequestStart = () => {} } = {}) {
     function validate(url) {
         const parsed = new URL(url);
         const localTest = allowTestLoopback && parsed.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(parsed.hostname);
@@ -14,6 +14,9 @@ function createHeadlessHttp({ fetchImpl = fetch, allowTestLoopback = false, onFa
             body: arg.body, signal: AbortSignal.any([AbortSignal.timeout(Math.min(600_000, Math.max(1000, arg.requestTimeoutMs || 120_000))), ...(arg.signal ? [arg.signal] : [])]), redirect: 'error',
         };
         onRequestStart(); // Durable marker must succeed before dispatch.
+        if (onPrompt) {
+            try { onPrompt(options.body); } catch { /* Debugging cannot interrupt a request. */ }
+        }
         try { return await fetchImpl(target, options); } catch (error) { onFailure(arg.signal?.aborted ? 'PROVIDER_ABORTED' : ['TimeoutError','AbortError'].includes(error?.name) ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR'); throw error; }
     }
     async function globalFetch(url, arg = {}) {

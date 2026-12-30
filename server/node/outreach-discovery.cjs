@@ -16,6 +16,11 @@ function discoverOpportunity({ characterId, chat, now, intervalMs }) {
 function opportunitySourceProblem(chat, payload, excluded = new Set()) {
     if (!chat) return 'missing-chat';
     if (payload.companion && require('./companion-plans.cjs').interaction(chat, excluded)?.hash !== payload.interactionHash) return 'superseded-interaction';
+    if (payload.requestSource) {
+        const origin = chat.message.find(m=>m.role==='user' && m.chatId===payload.requestSource);
+        if (!origin) return 'source-message-missing';
+        if (require('./companion-plans.cjs').hash([origin.data,origin.time])!==payload.requestDigest) return 'source-message-edited';
+    }
     if (!payload.sourceMessageId) return null;
     const source = chat.message.find(message => message.chatId === payload.sourceMessageId);
     if (!source) return 'source-message-missing';

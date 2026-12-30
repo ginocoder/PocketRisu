@@ -2380,6 +2380,7 @@ export interface Message{
     saying?: string
     chatId?:string
     time?: number
+    proactive?: boolean
     generationInfo?: MessageGenerationInfo
     promptInfo?: MessagePresetInfo
     name?:string

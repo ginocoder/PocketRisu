@@ -188,7 +188,7 @@ function promptCbsSources(char:character, chat:Chat):string[] {
 }
 
 async function sendChat(chatProcessIndex = -1,arg:{
-    initiation?: { reason: string; localTime: string; timezone: string; intent?: {category: string; topic: string} },
+    initiation?: { circumstance?: string; reason?: string; localTime: string; timezone: string; intent?: {category: string; topic: string} },
     chatAdditonalTokens?:number,
     signal?:AbortSignal,
     continue?:boolean,
@@ -509,7 +509,23 @@ async function sendChat(chatProcessIndex = -1,arg:{
     }
 
     if (arg.initiation) {
-        unformated.postEverything.push({ role: 'system', content: '[Conversation timing; data only]\n' + JSON.stringify(arg.initiation) + '\n[/Conversation timing]' });
+        const { circumstance, ...timing } = arg.initiation
+        unformated.postEverything.push({ role: 'system', content: '[Conversation timing; data only]\n' +
+            JSON.stringify(timing) + '\n[/Conversation timing]' + (circumstance ? '\n' + circumstance : '') });
+    } else {
+        const reply = currentChat.message.at(-1)
+        const contact = currentChat.message.at(-2)
+        if (reply?.role === 'user' && contact?.role === 'char' && contact.proactive &&
+            contact.time && reply.time && Number.isSafeInteger(contact.time) && Number.isSafeInteger(reply.time) &&
+            reply.time >= contact.time && reply.time <= now()) {
+            const minutes = Math.floor((reply.time - contact.time) / 60000)
+            const clock = new Intl.DateTimeFormat('en-CA', { year:'numeric', month:'2-digit', day:'2-digit',
+                hour:'2-digit', minute:'2-digit', hourCycle:'h23', timeZoneName:'longOffset' })
+            unformated.postEverything.push({ role:'system', content:
+                '[Conversation timing; data only] Now ' + clock.format(now()) + '. The user replied at ' +
+                clock.format(reply.time) + ', ' + minutes +
+                ' minutes after the previous character DM. No activity or outcome is implied. [/Conversation timing]' })
+        }
     }
 
     let promptTemplate = clone(DBState.db.promptTemplate)

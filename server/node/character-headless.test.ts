@@ -373,3 +373,16 @@ describe('example boundary on the serialized streaming request', () => {
         expect(messages[example+2]).toEqual({role:'assistant',content:'turn 31'})
     })
 })
+
+it.each([true,false])('keeps delayed reply timing out of history and summaries (proactive=%s)', async proactive=>{
+    const {options,requests}=runtime(true)
+    const chat=options.database.characters[0].chats[0]
+    const before=structuredClone(chat.hypaV3Data)
+    Object.assign(chat.message.at(-2),{time:options.now()-21600000,proactive})
+    chat.message.at(-1).time=options.now()
+    const result=await createHeadlessCharacter(options).generate()
+    expect(JSON.stringify(requests).includes('360 minutes after')).toBe(proactive)
+    expect(JSON.stringify(requests)).toContain('Rin has dry humor')
+    expect(JSON.stringify(result.chat.message)).not.toContain('360 minutes after')
+    expect(result.chat.hypaV3Data.summaries).toEqual(before.summaries)
+})

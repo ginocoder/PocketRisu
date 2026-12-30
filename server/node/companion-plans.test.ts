@@ -139,3 +139,139 @@ test('quiet-hour retry uses actual timezone openings across both DST transitions
     expect(policyRetryAt({},policy,Date.parse('2026-11-01T06:30:00Z'),'quiet-hours')).toBe(Date.parse('2026-11-01T08:00:00Z'))
     expect(policyRetryAt({},policy,Date.parse('2026-03-08T07:30:00Z'),'quiet-hours')).toBe(Date.parse('2026-03-08T08:00:00Z'))
 })
+
+test.each([
+    ['Check back at 4 PM', 240],
+    ["Don't text me until 4 PM", 240],
+    ['Text me in 30 minutes', 30],
+    ["Don’t text me for a little while", 30],
+    ["don't text me for 2 hours", 120],
+] as const)('anchors %s to user time in Chicago', (data,minutes)=>{
+    const f=fixture({policy:{timezone:'America/Chicago'}})
+    try {
+        f.chat.message[0].data=data
+        expect(f.ensure().due_at).toBe(f.start+minutes*60000)
+    } finally {f.db.close()}
+})
+test('one committed event advances the plan exactly once when two are allowed',async()=>{
+    const f=fixture({policy:{unansweredLimit:2}})
+    try {
+        const p=f.ensure(); f.time(p.due_at);await f.service.tick()
+        f.chat.message.push({role:'char',chatId:'p1',time:p.due_at,data:'hello'})
+        const next=f.ensure()
+        expect(next.id).not.toBe(p.id)
+        expect(f.ensure(()=>0).id).toBe(next.id)
+        expect(next.due_at).toBeGreaterThan(p.due_at)
+    } finally { f.db.close() }
+})
+
+test('replacement, cancellation, indefinite pause and resumption use the latest instruction',async()=>{
+    const f=fixture()
+    const exchange=(data:string,n:number)=>{
+        const time=f.start+n*60000
+        f.chat.message.push({role:'user',chatId:'u'+n,time,data},{role:'char',chatId:'a'+n,time:time+1,data:'ok'})
+        f.time(time+1)
+        return f.ensure()
+    }
+    try {
+        const first=exchange('text me in 2 hours',2)
+        const second=exchange('check back at 8 pm, actually text me in 30 minutes',3)
+        expect(second.due_at).toBe(f.start+33*60000)
+        expect(f.row(first.id).status).toBe('cancelled')
+        expect(exchange('cancel that check-in',4).reason_code).toBe('request-cancelled')
+        expect(f.row(second.id).status).toBe('cancelled')
+        const pause=exchange("I’ll text you when I’m ready",5)
+        f.time(f.start+86400000*10);await f.service.tick()
+        expect(f.ensure().id).toBe(pause.id);expect(f.calls()).toBe(0)
+        expect(exchange("i'm back",15000).status).toBe('pending')
+    } finally {f.db.close()}
+})
+
+test('short retries stop at the limit and a fresh cycle is sampled only once after a day',async()=>{
+    const f=fixture({policy:{maxDeferrals:0},decision:()=>({action:'skip',reasonCode:'timing'})})
+    try {
+        const p=f.ensure();f.time(p.due_at);await f.service.tick()
+        expect(f.ensure().reason_code).toBe('deferral-limit')
+        f.time(p.due_at+86400000)
+        const next=f.ensure()
+        expect(next.id).not.toBe(p.id);expect(f.ensure().id).toBe(next.id)
+        expect(f.calls()).toBe(1)
+    } finally {f.db.close()}
+})
+
+test('commit order resets after a same-millisecond response and isolates other chats',()=>{
+    const f=fixture()
+    try {
+        const {unansweredEvents}=require('./companion-plans.cjs')
+        const at=f.start+60000
+        const add=f.db.prepare("INSERT INTO proactive_events(id,character_id,chat_id,due_at,expires_at,status,updated_at,sent_message_ids) VALUES(?,'c',?,1,2,'sent',?,?)")
+        add.run('a','t',at,'["p"]');add.run('b','other',at+1,'["q"]')
+        f.chat.message.push({role:'char',chatId:'p',data:'hi',time:at})
+        expect(unansweredEvents(f.db,'c',f.chat)).toHaveLength(1)
+        f.chat.message.push({role:'user',chatId:'reply',data:'hello',time:at})
+        expect(unansweredEvents(f.db,'c',f.chat)).toHaveLength(0)
+    } finally {f.db.close()}
+})
+
+test('a scheduled instant survives timezone changes and intervening chat, but not an edited source',()=>{
+    const f=fixture({policy:{timezone:'America/Chicago'}})
+    try {
+        f.chat.message[0].data='check back at 4 pm'
+        const p=f.ensure()
+        f.policy.timezone='America/New_York'
+        expect(f.ensure().due_at).toBe(p.due_at)
+        f.chat.message.push({role:'user',chatId:'u2',data:'thanks',time:f.start+120000},{role:'char',chatId:'a2',data:'ok',time:f.start+121000})
+        f.time(f.start+122000)
+        const next=f.ensure()
+        expect(next.due_at).toBe(p.due_at)
+        expect(f.row(p.id).status).toBe('cancelled')
+        f.chat.message[0].data='never mind'
+        const {opportunitySourceProblem}=require('./outreach-discovery.cjs')
+        expect(opportunitySourceProblem(f.chat,JSON.parse(next.payload))).toBe('source-message-edited')
+    } finally {f.db.close()}
+})
+test('a missed expired appointment returns to a single forward window without catch-up',async()=>{
+    const f=fixture()
+    try {
+        f.chat.message[0].data='text me in 30 minutes'
+        const p=f.ensure()
+        f.time(p.expires_at+1);await f.service.tick()
+        expect(f.row(p.id).status).toBe('expired')
+        const next=f.ensure()
+        expect(next.due_at).toBeGreaterThan(p.expires_at)
+        expect(f.ensure().id).toBe(next.id);expect(f.calls()).toBe(0)
+    } finally {f.db.close()}
+})
+test('a valid two-day deferral does not die at the original expiry',async()=>{
+    const f=fixture({decision:(now:number)=>({action:'defer',nextCheckAt:now+2*86400000,reasonCode:'busy'})})
+    try {
+        const p=f.ensure();f.time(p.due_at);await f.service.tick()
+        const next=f.ensure()
+        expect(next.status).toBe('pending')
+        expect(next.due_at).toBe(p.due_at+2*86400000)
+        expect(next.expires_at).toBeGreaterThan(next.due_at)
+    } finally {f.db.close()}
+})
+
+test('expiry cannot renew an interrupted paid attempt or failed commit',()=>{
+    for (const [request,attempts] of [[1,0],[0,1]]) {
+        const f=fixture()
+        try {
+            const p=f.ensure()
+            f.db.prepare("UPDATE proactive_events SET status='expired',reason_code='expired-after-quiet-hours',request_started=?,commit_attempts=?").run(request,attempts)
+            f.time(p.expires_at+86400000)
+            expect(f.ensure().id).toBe(p.id)
+            expect(f.db.prepare('SELECT id FROM proactive_events').all()).toHaveLength(1)
+        } finally {f.db.close()}
+    }
+})
+
+test('silence cannot justify re-asking for the same information under a different label',()=>{
+    const {repeatsQuestion}=require('./companion-plans.cjs')
+    const decision={intent:{category:'follow-up',topic:'Checking if the puzzle box or delivery ever showed up, since both seem to be missing.'},reason:'Two open questions from earlier messages remain unanswered.'}
+    const contacts=[{unanswered:true,text:'did the puzzle box ever turn up?'},{unanswered:true,text:'any sign of that delivery yet?'}]
+    expect(repeatsQuestion(decision,contacts)).toBe(true)
+    expect(repeatsQuestion({...decision,reason:'A promised check before the deadline.'},contacts)).toBe(false)
+    expect(repeatsQuestion({...decision,intent:{category:'question',topic:'What makes a good song?'}},contacts)).toBe(false)
+    expect(repeatsQuestion(decision,contacts.map(c=>({...c,unanswered:false})))).toBe(false)
+})

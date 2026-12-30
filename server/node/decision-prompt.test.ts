@@ -1,13 +1,16 @@
 import {test,expect} from 'vitest'
 const {decisionPrompt}=require('./decision-prompt.cjs')
 const {parseDecisionResponse}=require('./decision-response.cjs')
-test('model-facing send/skip examples are valid JSON accepted by the same parser',()=>{
+test('the send schema parses without priming a recent topic or fictional busy period',()=>{
     const prompt=decisionPrompt({companion:true,routines:true})
-    const send=prompt.split('Send example: ')[1].split('. Skip example: ')[0]
-    const skip=prompt.split('Skip example: ')[1].split('. For defer')[0]
-    const response=(content:string)=>({choices:[{message:{content}}]})
-    expect(parseDecisionResponse(response(send),{requireIntent:true}).send).toBe(true)
-    expect(parseDecisionResponse(response(skip),{requireIntent:true})).toMatchObject({send:false,reasonCode:'explicit-no-contact'})
+    const schema=JSON.parse(prompt.match(/\{"action":"send".*?\}\./)![0].slice(0,-1))
+    schema.intent={category:'opinion',topic:'An unexpected design compromise'}
+    schema.reason='A new angle'
+    expect(parseDecisionResponse({choices:[{message:{content:JSON.stringify(schema)}}]},{requireIntent:true}).send).toBe(true)
     expect(prompt).toContain('at most 12 words and 100 characters')
-    expect(prompt).not.toContain('days:[0=')
+    expect(prompt).toContain('routineCandidates')
+    expect(prompt).not.toContain('grounded in recent conversation')
+    expect(prompt).not.toContain('offscreen activities')
+    expect(decisionPrompt({companion:false,previous:true})).toContain('paraphrases')
+    expect(decisionPrompt({companion:true})).not.toContain('routineCandidates')
 })

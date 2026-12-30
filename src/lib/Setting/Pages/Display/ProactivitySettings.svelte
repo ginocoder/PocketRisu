@@ -45,7 +45,28 @@
         }
         return response.json();
     }
+    let inspection = $state<{id:string, note:string, text?:string} | null>(null)
+    let inspectionVersion = 0
+    async function inspect(id:string, method:'GET'|'POST'|'DELETE') {
+        const version = ++inspectionVersion
+        inspection = null
+        try {
+            const result = await request('/'+encodeURIComponent(characterId)+'/events/'+encodeURIComponent(id)+'/prompts', {method, cache:'no-store'})
+            if (version !== inspectionVersion || method === 'DELETE') return
+            const note = !result ? 'No capture available.' : !result.decision ? 'Waiting for the next decision.' :
+                result.generation ? 'Decision and generation requests' : 'Decision only. Generation may be pending or skipped.'
+            const text = ['decision','generation'].flatMap(stage =>
+                (result?.[stage] || []).map((m:any,i:number) =>
+                    [stage, i+1, m.role, m.name].filter(Boolean).join(' · ') + '\n' + m.content)
+            ).join('\n\n')
+            inspection = {id,note,text}
+        } catch {
+            if (version === inspectionVersion) inspection = {id,note:'Could not access this check. Refresh checks and try again.'}
+        }
+    }
     async function choose() {
+        inspectionVersion++
+        inspection = null
         olderChecksOpen = false; olderChecksLimit = 10;
         chatId = current?.chats[current.chatPage]?.id || current?.chats[0]?.id || '';
         const policy = saved.find(row => row.characterId === characterId);
@@ -244,6 +265,22 @@
             {#if event.status === 'uncertain'}<p>Generation completion is uncertain. No automatic retry is made, to avoid duplicate messages or API charges. No new notification is queued without a committed message.</p>{/if}
             {#if event.failureCode}<p>{event.reasonCode === 'decision-failed' ? 'Decision diagnostic' : ['pre-request-retry','pre-request-retries-exhausted'].includes(event.reasonCode) ? 'Pre-request diagnostic' : 'Generation diagnostic (may identify the last failed upstream request)'}: {event.failureCode}</p>{/if}
             {#if payload(event.decision).normalizations?.length}<p>Locally normalized: {payload(event.decision).normalizations.join(', ')}</p>{/if}
+            <details>
+                <summary class="cursor-pointer">Inspect prompts</summary>
+                <p>Private chat and memory text. Capture replaces any previous capture. Waits up to 24 hours for one decision, then keeps its requests in server memory for 30 minutes. No extra model call.</p>
+                <div class="flex flex-wrap gap-2">
+                    {#if event.status==='pending'}<button class="border rounded p-1" onclick={()=>inspect(event.id,'POST')}>Capture next attempt</button>{/if}
+                    <button class="border rounded p-1" onclick={()=>inspect(event.id,'GET')}>View capture</button>
+                    <button class="border rounded p-1" onclick={()=>inspect(event.id,'DELETE')}>Clear capture</button>
+                </div>
+                {#if inspection?.id===event.id && inspection}
+                    <p>{inspection.note}</p>
+                    {#if inspection.text}
+                        <button class="underline" onclick={()=>{inspection=null}}>Hide prompts</button>
+                        <pre class="whitespace-pre-wrap break-all max-h-96 overflow-auto select-text">{inspection.text}</pre>
+                    {/if}
+                {/if}
+            </details>
             <p>Code: {event.reasonCode || '—'}</p>
             </div></details>
             {#if !['sent', 'declined', 'cancelled', 'expired', 'blocked', 'failed', 'uncertain', 'commit-failed'].includes(event.status)}<button class="border rounded px-2 py-1 mt-1" onclick={() => cancel(event.id)}>Cancel</button>{/if}
