@@ -122,6 +122,44 @@ describe('full ordinary character pipeline with every browser closed', () => {
         expect(result.chat.message.at(-2).data).toBe(original.data)
         expect(result.messages[0].data).toBe('yeah, how did the exam go?')
     })
+    it('observes only in-window images and reuses those cached descriptions on the next headless turn', async () => {
+        const { options, requests } = runtime()
+        options.database.maxContext = 500
+        options.database.maxResponse = 32
+        const chat = options.database.characters[0].chats[0]
+        const images: Record<string, string> = {
+            'headless-old-image': 'data:image/png;base64,' + Buffer.from('synthetic-headless-old').toString('base64'),
+            'headless-recent-image': 'data:image/png;base64,' + Buffer.from('synthetic-headless-recent').toString('base64'),
+        }
+        chat.message = [
+            { role: 'user', data: 'Ancient photo dump ' + 'padding '.repeat(800) + ' {{inlayed::headless-old-image}}', time: options.now() - 86400_000, chatId: 'old-user' },
+            { role: 'char', data: 'noted the old photos ' + 'padding '.repeat(400), time: options.now() - 86399_000, chatId: 'old-char', saying: 'character' },
+            { role: 'user', data: 'look at this {{inlay::headless-recent-image}}', time: options.now() - 1000, chatId: 'recent-user' },
+        ]
+        options.getInlayAsset = async (id: string) => ({ type: 'image', ext: 'png', name: id, width: 1, height: 1, data: images[id] })
+        const observed: string[] = []
+        const cache = new Map<string, string>()
+        options.observeImage = async (data: string) => {
+            const id = Object.keys(images).find(key => images[key] === data)
+            expect(id).toBeDefined()
+            observed.push(id!)
+            if (!cache.has(data)) cache.set(data, 'Observation for ' + id)
+            return cache.get(data)
+        }
+        const first = createHeadlessCharacter(options)
+        expect((await first.generate()).messages[0].data).toBe('yeah, how did the exam go?')
+        expect(observed).toEqual(['headless-recent-image'])
+        expect(JSON.stringify(requests.at(-1))).toContain('Observation for headless-recent-image')
+        expect(JSON.stringify(requests.at(-1))).not.toContain('Observation for headless-old-image')
+        expect(JSON.stringify(requests.at(-1))).not.toContain('Ancient photo dump')
+        observed.length = 0
+        options.database = first.database
+        options.database.characters[0].chats[0].message.push({ role: 'user', data: 'A text-only follow-up.', time: options.now(), chatId: 'follow-up' })
+        const second = createHeadlessCharacter(options)
+        expect((await second.generate()).messages[0].data).toBe('yeah, how did the exam go?')
+        expect(observed).toEqual(['headless-recent-image'])
+        expect(JSON.stringify(requests.at(-1))).toContain('Observation for headless-recent-image')
+    })
     it('rejects unsupported Lua or plugin features before calling a provider', () => {
         const { options, requests } = runtime()
         options.database.plugins = [{ name: 'synthetic-plugin' }]

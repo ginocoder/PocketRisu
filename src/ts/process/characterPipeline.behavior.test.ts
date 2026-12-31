@@ -174,6 +174,87 @@ describe('normal character pipeline baseline with synthetic data', () => {
         expect(get(requestDiagnostics).get('chat')?.stages.some(row => row.stage === 'vision')).toBe(false)
     })
 
+    it('skips server lookups for cached image descriptions outside the active context window', async () => {
+        const db = getDatabase(), chat = db.characters[0].chats[0]
+        db.maxContext = 500
+        db.maxResponse = 32
+        const oldIds = ['old-image-one', 'old-image-two']
+        chat.message = [
+            { role: 'user', data: 'Ancient photo dump ' + 'padding '.repeat(800) + oldIds.map(id => ' {{inlayed::' + id + '}}').join(''), time: Date.now() - 86400_000, chatId: 'old-user' },
+            { role: 'char', data: 'noted the old photos ' + 'padding '.repeat(400), time: Date.now() - 86399_000, chatId: 'old-char', saying: 'character' },
+            { role: 'user', data: 'look at this {{inlay::recent-image}}', time: Date.now() - 1000, chatId: 'recent-user' },
+        ]
+        for (const id of [...oldIds, 'recent-image']) recorded.images[id] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-' + id), width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        const lookedUp: string[] = []
+        vi.mocked(fetch).mockImplementation(async (url, init) => {
+            const version = versionResponse(url); if (version) return version
+            if (url !== '/api/image-observations') throw Error('Unexpected request')
+            const image = JSON.parse(String(init.body)).data
+            const id = [...oldIds, 'recent-image'].find(id => recorded.images[id].data === image)
+            expect(id).toBeDefined()
+            lookedUp.push(id!)
+            return new Response(JSON.stringify({ observation: 'Observation for ' + id, cached: true }))
+        })
+        expect(await sendChat()).toBe(true)
+        expect(lookedUp).toEqual(['recent-image'])
+        expect(JSON.stringify(recorded.requests.at(-1))).toContain('Observation for recent-image')
+        expect(JSON.stringify(recorded.requests.at(-1))).not.toContain('Observation for old-image')
+        expect(JSON.stringify(recorded.requests.at(-1))).not.toContain('Ancient photo dump')
+        generationStates.set(new Map()); vi.mocked(fetch).mockClear(); lookedUp.length = 0
+        chat.message.push({ role: 'user', data: 'A text-only follow-up.', time: Date.now(), chatId: 'follow-up' })
+        expect(await sendChat()).toBe(true)
+        expect(lookedUp).toEqual([])
+        expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/image-observations')).toHaveLength(0)
+        expect(JSON.stringify(recorded.requests.at(-1))).toContain('Observation for recent-image')
+        expect(get(requestDiagnostics).get('chat')?.imagesReused).toBe(1)
+        expect(get(requestDiagnostics).get('chat')?.imagesRequested ?? 0).toBe(0)
+    })
+
+    it('still resolves an in-window image-only message after deferring description lookups', async () => {
+        const chat = getDatabase().characters[0].chats[0]
+        chat.message.at(-1).data = '{{inlay::image-only}}'
+        recorded.image = { type: 'image', data: 'data:image/png;base64,fixture-image-only', width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        vi.mocked(fetch).mockImplementation(async url => versionResponse(url) ?? new Response(JSON.stringify({ observation: 'A lone synthetic lantern.', cached: true })))
+        expect(await sendChat()).toBe(true)
+        expect(JSON.stringify(recorded.requests.at(-1))).toContain('A lone synthetic lantern.')
+    })
+
+    it('skips out-of-window image lookups in adaptive context and still resolves the current image', async () => {
+        const db = getDatabase(), chat = db.characters[0].chats[0]
+        db.adaptiveContext = true
+        db.inspectContext = true
+        chat.message = [
+            ...Array.from({length: 36}, (_, i) => ({
+                role: (i % 2 ? 'char' : 'user') as 'char' | 'user',
+                chatId: 'old-' + i,
+                data: i === 0 ? 'Old scene {{inlayed::adaptive-old-image}}' : 'Earlier turn ' + i,
+                time: Date.now() - 86400_000 + i * 1000,
+                saying: i % 2 ? 'character' : undefined,
+            })),
+            { role: 'user', data: 'look {{inlay::adaptive-recent-image}}', time: Date.now(), chatId: 'adaptive-recent' },
+        ]
+        recorded.images['adaptive-old-image'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-adaptive-old'), width: 1, height: 1 }
+        recorded.images['adaptive-recent-image'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-adaptive-recent'), width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        const lookedUp: string[] = []
+        vi.mocked(fetch).mockImplementation(async (url, init) => {
+            const version = versionResponse(url); if (version) return version
+            if (url !== '/api/image-observations') throw Error('Unexpected request')
+            const image = JSON.parse(String(init.body)).data
+            const id = ['adaptive-old-image', 'adaptive-recent-image'].find(id => recorded.images[id].data === image)
+            expect(id).toBeDefined()
+            lookedUp.push(id!)
+            return new Response(JSON.stringify({ observation: 'Observation for ' + id, cached: true }))
+        })
+        expect(await sendChat()).toBe(true)
+        expect(lookedUp).toEqual(['adaptive-recent-image'])
+        expect(JSON.stringify(recorded.requests.at(-1))).toContain('Observation for adaptive-recent-image')
+        expect(JSON.stringify(recorded.requests.at(-1))).not.toContain('Observation for adaptive-old-image')
+        expect(get(requestDiagnostics).get('chat')?.context.range[0]).toBeGreaterThan(1)
+    })
+
     it('resolves three historical images once and reuses all three on consecutive text-only turns', async () => {
         const chat = getDatabase().characters[0].chats[0]
         const ids = ['image-one', 'image-two', 'image-three']
