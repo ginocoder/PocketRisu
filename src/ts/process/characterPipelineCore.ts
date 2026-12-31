@@ -337,6 +337,46 @@ async function sendChat(chatProcessIndex = -1,arg:{
     if (abortSignal.aborted) diagnosticAbort()
     try {
     const observeImage = runtime.createImageObserver?.(diagnose) ?? runtime.observeImage
+    type PendingImageObservation = { data: string; name: string; earlier: boolean }
+    const pendingImageObservations = new WeakMap<OpenAIChat, PendingImageObservation[]>()
+    const hasPendingImageObservations = (chat: OpenAIChat) => (pendingImageObservations.get(chat)?.length ?? 0) > 0
+    const mergePendingImageObservations = (target: OpenAIChat, source: OpenAIChat) => {
+        const extra = pendingImageObservations.get(source)
+        if (!extra?.length) return
+        pendingImageObservations.set(target, [...(pendingImageObservations.get(target) ?? []), ...extra])
+        pendingImageObservations.delete(source)
+    }
+    const observationText = async (pending: PendingImageObservation) => {
+        let observation: string | undefined
+        try {
+            let didWork = false
+            const onWork = () => { didWork = true; diagnose({ type: 'stage', stage: 'vision' }) }
+            if (!runtime.createImageObserver) onWork()
+            observation = await observeImage?.(pending.data, onWork, pending.name)
+            diagnose({ type: 'image', reused: !didWork })
+        } catch (error) {
+            if (observeImage) {
+                if (error instanceof Error) {
+                    error.message += pending.earlier
+                        ? ' The image reference is in an earlier message, not the latest message.'
+                        : ' The image reference is in the latest message.';
+                }
+                throw error;
+            }
+            /* Preserve fallback for adapters without a configured observer. */
+        }
+        diagnose({ type: 'stage', stage: 'history' })
+        if (observation) return `[Image observation]\n${observation}\n[/Image observation]`
+        const captionResult = await runImageEmbedding(pending.data)
+        return `[${captionResult[0].generated_text}]`
+    }
+    const attachPendingImageObservations = async (chat: OpenAIChat) => {
+        const pending = pendingImageObservations.get(chat)
+        if (!pending?.length) return
+        pendingImageObservations.delete(chat)
+        for (const item of pending) chat.content += await observationText(item)
+        chat.content = chat.content.trim()
+    }
     // Resumable-send tombstone (pendingSends.ts): registered BEFORE the
     // pipeline so a tab death anywhere in it (translate → memory → request)
     // leaves the marker; cleared on every conclude path. Previews never
@@ -1120,6 +1160,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         }
 
         let multimodal:MultiModal[] = []
+        const pendingImages: PendingImageObservation[] = []
         const modelinfo = getModelInfo(mainModel)
         if(inlays.length > 0){
             for(const inlay of inlays){
@@ -1135,31 +1176,14 @@ async function sendChat(chatProcessIndex = -1,arg:{
                         })
                     }
                     else{
-                        let observation: string | undefined
-                        try {
-                            let didWork = false
-                            const onWork = () => { didWork = true; diagnose({ type: 'stage', stage: 'vision' }) }
-                            if (!runtime.createImageObserver) onWork()
-                            observation = await observeImage?.(String(inlayData.data), onWork, inlayName)
-                            diagnose({ type: 'image', reused: !didWork })
-                        } catch (error) {
-                            if (observeImage) {
-                                if (error instanceof Error) {
-                                    const earlier = msg !== ms.at(-1);
-                                    error.message += earlier
-                                        ? ' The image reference is in an earlier message, not the latest message.'
-                                        : ' The image reference is in the latest message.';
-                                }
-                                throw error;
-                            }
-                            /* Preserve fallback for adapters without a configured observer. */
-                        }
-                        diagnose({ type: 'stage', stage: 'history' })
-                        if (observation) formatedChat += `[Image observation]\n${observation}\n[/Image observation]`
-                        else {
-                            const captionResult = await runImageEmbedding(inlayData.data)
-                            formatedChat += `[${captionResult[0].generated_text}]`
-                        }
+                        // Defer cached description lookups until the active
+                        // context window is known. Out-of-window images are
+                        // not needed for this request.
+                        pendingImages.push({
+                            data: String(inlayData.data),
+                            name: inlayName,
+                            earlier: msg !== ms.at(-1),
+                        })
                     }
                 }
                 if(inlayData?.type === 'video' || inlayData?.type === 'audio'){
@@ -1252,6 +1276,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         if(chat.multimodals.length === 0){
             delete chat.multimodals
         }
+        if(pendingImages.length) pendingImageObservations.set(chat, pendingImages)
         chats.push(chat)
         const tokens = await tokenizer.tokenizeChat(chat)
         currentTokens += tokens
@@ -1385,7 +1410,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
         }
         return v
     }).filter((v) => {
-        return v.content.trim() !== '' || (v.multimodals && v.multimodals.length > 0)
+        return v.content.trim() !== '' || (v.multimodals && v.multimodals.length > 0) || hasPendingImageObservations(v)
     })
 
     for(const depthPrompt of depthPrompts){
@@ -1442,7 +1467,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
     const wrappedMemory = new WeakSet<OpenAIChat>()
     function pushPrompts(cha:OpenAIChat[]){
         for(const chat of cha){
-            if(!chat.content.trim() && !(chat.multimodals && chat.multimodals.length > 0)){
+            if(!chat.content.trim() && !(chat.multimodals && chat.multimodals.length > 0) && !hasPendingImageObservations(chat)){
                 continue
             }
             if (adaptive) emitted.add(chat)
@@ -1456,6 +1481,7 @@ async function sendChat(chatProcessIndex = -1,arg:{
                 if(endf && endf.role === 'system' && endf.memo === chat.memo && endf.name === chat.name
                     && (!adaptive || (sections.get(endf) === sections.get(chat) && !positions.has(chat) && !positions.has(endf)))){
                     formated[formated.length - 1].content += '\n\n' + chat.content
+                    mergePendingImageObservations(endf, chat)
                 }
                 else{
                     formated.push(chat)
@@ -1701,6 +1727,9 @@ async function sendChat(chatProcessIndex = -1,arg:{
         v.content = v.content.trim()
         return v
     })
+    // Resolve cached image descriptions only for messages that survived
+    // context-window, memory and template selection.
+    for (const chat of formated) await attachPendingImageObservations(chat)
 
     if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
         promptBodyformatedForChatStore = promptBodyformatedForChatStore.map((v) => {
