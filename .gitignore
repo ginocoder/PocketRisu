@@ -62,7 +62,11 @@ dist.zip
 
 # Due to Cargo.lock makes the project build fail, we ignore it
 Cargo.lock
-test/fixtures/
+# Real or private fixtures stay local. Synthetic character fixtures are tracked.
+test/fixtures/*
+!test/fixtures/characters/
+test/fixtures/characters/*
+!test/fixtures/characters/synthetic-*.json
 
 # Reproducible shared server bundle; build before packaging.
 /server/node/headless-generated/

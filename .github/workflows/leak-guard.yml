@@ -1,0 +1,22 @@
+name: Leak Guard
+
+on:
+  pull_request:
+
+concurrency:
+  group: leak-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  leak-guard:
+    name: Diff leak guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan pull request diff
+        run: bash .github/scripts/leak-guard.sh "${{ github.event.pull_request.base.sha }}"

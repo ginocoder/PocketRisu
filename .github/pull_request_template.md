@@ -1,11 +1,18 @@
-> Please read [CONTRIBUTING.md](https://github.com/PocketRisu/PocketRisu/blob/develop/CONTRIBUTING.md) for how pull requests are handled and credited.
+> Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request against `persistent-messaging`.
 
 ## PR Checklist
 
 - Required Checks
+    - [ ] `pnpm check`
+    - [ ] `pnpm build`
+    - [ ] `pnpm test`
+    - [ ] `pnpm test:compat`
+    - [ ] `pnpm test:server` if this change touches server code
     - [ ] Have you added type definitions?
     - [ ] Have you tested your changes?
     - [ ] Have you checked that it won't break any existing features?
+    - [ ] Does the diff stay free of secrets, `.env`, user data, `save/`, local development directories, and real fixtures?
+    - [ ] If character or Hypa memory processing changed, does browser/Node parity still hold?
 - [ ] If your PR uses models[^1], check the following:
     - [ ] Have you checked if it works normally in all models / providers?
 - [ ] If your PR is highly AI generated[^2], check the following:
@@ -31,8 +38,18 @@ If there are none, please write "None".
 
 Please describe the changes made in this pull request in detail.
 
+## Verification
+
+List the commands you ran and their results.
+
 ## Impact
 
 Please describe any potential impacts this PR may have on existing functionality or users.
 
+## Remaining risks
+
+Note any remaining risks, skipped checks, or follow-up work.
+
 ## Additional Notes
+
+This fork is based on upstream PocketRisu. Keep upstream attribution intact.

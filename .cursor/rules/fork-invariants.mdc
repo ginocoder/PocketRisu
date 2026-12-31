@@ -1,0 +1,13 @@
+---
+description: Enforce PocketRisu fork invariants for hands-off development
+alwaysApply: true
+---
+
+Follow [AGENTS.md](../../AGENTS.md).
+
+- Target `persistent-messaging` with a feature branch. Do not commit to that base branch.
+- Run `pnpm check`, `pnpm build`, `pnpm test`, and `pnpm test:compat` before treating a pull request as ready. Also run `pnpm test:server` when server code changes.
+- Use synthetic fixtures only. Never commit secrets, `.env`, user data, `save/`, or local development directories.
+- Keep headless and proactive features off by default.
+- Keep browser and Node character processing and Hypa memory processing in parity.
+- Investigation reports evidence and root cause without speculative edits. Implementation keeps the diff scoped and runs every required gate. Review audits invariants, parity, leak safety, and tests.
