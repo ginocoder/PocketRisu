@@ -1,0 +1,5 @@
+{
+  "name": "PocketRisu",
+  "baseInstall": "set -euo pipefail\nnode_major=\"$(node -p \"process.versions.node.split('.')[0]\" 2>/dev/null || true)\"\nif [ \"$node_major\" != \"24\" ]; then\n  curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -\n  sudo apt-get install -y nodejs\nfi\nif ! command -v python3 >/dev/null || ! command -v make >/dev/null || ! command -v g++ >/dev/null; then\n  sudo apt-get update\n  sudo apt-get install -y python3 make g++\nfi\nsudo corepack enable || corepack enable\ncorepack prepare pnpm@10.34.1 --activate\nnode -e \"if (!process.versions.node.startsWith('24.')) { console.error('Node 24 required, found ' + process.version); process.exit(1) }\"\ntest \"$(pnpm -v)\" = \"10.34.1\"",
+  "install": "corepack enable && corepack prepare pnpm@10.34.1 --activate && pnpm install --frozen-lockfile"
+}
