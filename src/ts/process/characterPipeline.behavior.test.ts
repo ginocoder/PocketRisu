@@ -287,6 +287,202 @@ describe('normal character pipeline baseline with synthetic data', () => {
         expect(chat.message[0].data).toBe(original)
     })
 
+    const enableHypaMemory = (experimental = false) => {
+        const db = getDatabase(); const char = db.characters[0]; const chat = char.chats[0]
+        const preset = createHypaV3Preset('Synthetic', { recentMemoryRatio: 1, similarMemoryRatio: 0, useExperimentalImpl: experimental, maxChatsPerSummary: 4, queryChatCount: 2 })
+        db.memoryPresetId = 'memory'; db.memoryPresets = [{ id: 'memory', name: 'Synthetic', canon: { source: 'hypaV3', settings: preset.settings, budget: 1 }, blocks: [] }]
+        chat.memoryPresetId = 'memory'; chat.supaMemory = true
+        return { db, chat }
+    }
+
+    it.each([false, true])('includes cached image descriptions when Hypa V3 summarizes older messages (experimental %s)', async experimental => {
+        const { db, chat } = enableHypaMemory(experimental)
+        db.maxContext = 560
+        db.maxResponse = 32
+        chat.message = [
+            { role: 'user', data: 'Look at the old greenhouse {{inlayed::summarized-image}} {{inlayed::summarized-image}}', time: Date.now() - 86400_000, chatId: 'old-image' },
+            { role: 'char', data: 'That greenhouse photo is useful. ' + 'padding '.repeat(120), time: Date.now() - 86399_000, chatId: 'old-char', saying: 'character' },
+            { role: 'user', data: 'Older filler ' + 'padding '.repeat(120), time: Date.now() - 86398_000, chatId: 'old-fill-user' },
+            { role: 'char', data: 'Noted the filler. ' + 'padding '.repeat(120), time: Date.now() - 86397_000, chatId: 'old-fill-char', saying: 'character' },
+            { role: 'user', data: 'What should we do next?', time: Date.now() - 1000, chatId: 'recent-user' },
+        ]
+        recorded.images['summarized-image'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-summarized-image'), width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        const lookedUp: string[] = []
+        vi.mocked(fetch).mockImplementation(async (url, init) => {
+            const version = versionResponse(url); if (version) return version
+            if (url !== '/api/image-observations') throw Error('Unexpected request')
+            lookedUp.push('summarized-image')
+            expect(JSON.parse(String(init.body)).data).toBe(recorded.images['summarized-image'].data)
+            return new Response(JSON.stringify({ observation: 'A glass greenhouse with tomato vines.', cached: true }))
+        })
+        recorded.handler = async () => ({ type: 'success', result: 'Summary mentions a glass greenhouse with tomato vines.', model: 'deepseek-ai/DeepSeek-V3.2' })
+        expect(await sendChat()).toBe(true)
+        const memoryRequests = recorded.requests.filter(request => request.mode === 'memory')
+        expect(memoryRequests.length).toBeGreaterThan(0)
+        expect(JSON.stringify(memoryRequests)).toContain('A glass greenhouse with tomato vines.')
+        expect(getDatabase().characters[0].chats[0].hypaV3Data.summaries.some((summary: any) => summary.chatMemos.includes('old-image'))).toBe(true)
+        expect(lookedUp).toEqual(['summarized-image'])
+    })
+
+    it('does not look up already summarized older images that are outside the active window', async () => {
+        const { db, chat } = enableHypaMemory()
+        db.maxContext = 500
+        db.maxResponse = 32
+        chat.hypaV3Data = { summaries: [{ text: 'Alex photographed an old greenhouse.', chatMemos: ['old-image', 'old-char'], isImportant: true }] }
+        chat.message = [
+            { role: 'user', data: 'Ancient greenhouse {{inlayed::archived-image}} ' + 'padding '.repeat(80), time: Date.now() - 86400_000, chatId: 'old-image' },
+            { role: 'char', data: 'archived reply ' + 'padding '.repeat(40), time: Date.now() - 86399_000, chatId: 'old-char', saying: 'character' },
+            { role: 'user', data: 'look at this {{inlay::recent-image}}', time: Date.now() - 1000, chatId: 'recent-user' },
+        ]
+        recorded.images['archived-image'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-archived-image'), width: 1, height: 1 }
+        recorded.images['recent-image'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-recent-image'), width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        const lookedUp: string[] = []
+        vi.mocked(fetch).mockImplementation(async (url, init) => {
+            const version = versionResponse(url); if (version) return version
+            if (url !== '/api/image-observations') throw Error('Unexpected request')
+            const image = JSON.parse(String(init.body)).data
+            const id = ['archived-image', 'recent-image'].find(id => recorded.images[id].data === image)
+            expect(id).toBeDefined()
+            lookedUp.push(id!)
+            return new Response(JSON.stringify({ observation: 'Observation for ' + id, cached: true }))
+        })
+        expect(await sendChat()).toBe(true)
+        expect(lookedUp).toEqual(['recent-image'])
+        expect(JSON.stringify(recorded.requests.filter(request => request.mode === 'model').at(-1))).toContain('Observation for recent-image')
+        expect(JSON.stringify(recorded.requests)).not.toContain('Observation for archived-image')
+    })
+
+    it('summarizes an image-only older message instead of skipping it as empty', async () => {
+        const { db, chat } = enableHypaMemory()
+        db.maxContext = 560
+        db.maxResponse = 32
+        chat.message = [
+            { role: 'user', data: '{{inlayed::image-only-old}}', time: Date.now() - 86400_000, chatId: 'image-only-old' },
+            { role: 'char', data: 'I can see that photo. ' + 'padding '.repeat(120), time: Date.now() - 86399_000, chatId: 'old-char', saying: 'character' },
+            { role: 'user', data: 'Older filler ' + 'padding '.repeat(120), time: Date.now() - 86398_000, chatId: 'old-fill-user' },
+            { role: 'char', data: 'Noted the filler. ' + 'padding '.repeat(120), time: Date.now() - 86397_000, chatId: 'old-fill-char', saying: 'character' },
+            { role: 'user', data: 'Continue from that picture.', time: Date.now() - 1000, chatId: 'recent-user' },
+        ]
+        recorded.images['image-only-old'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-image-only-old'), width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        vi.mocked(fetch).mockImplementation(async url => versionResponse(url) ?? new Response(JSON.stringify({ observation: 'A lone brass lantern on a pier.', cached: true })))
+        recorded.handler = async () => ({ type: 'success', result: 'Summary mentions a lone brass lantern on a pier.', model: 'deepseek-ai/DeepSeek-V3.2' })
+        expect(await sendChat()).toBe(true)
+        expect(JSON.stringify(recorded.requests.filter(request => request.mode === 'memory'))).toContain('A lone brass lantern on a pier.')
+        expect(getDatabase().characters[0].chats[0].hypaV3Data.summaries.some((summary: any) => summary.chatMemos.includes('image-only-old'))).toBe(true)
+    })
+
+    it('reuses one lookup when the same image is summarized and later kept in context', async () => {
+        const { db, chat } = enableHypaMemory()
+        db.adaptiveContext = true
+        db.maxContext = 900
+        db.maxResponse = 32
+        chat.message = [
+            ...Array.from({ length: 8 }, (_, i) => ({
+                role: (i % 2 ? 'char' : 'user') as 'char' | 'user',
+                chatId: 'pad-' + i,
+                data: (i === 0 ? 'Shared scene {{inlayed::shared-image}} ' : 'Padded turn ' + i + ' ') + 'padding '.repeat(40),
+                time: Date.now() - 86400_000 + i * 1000,
+                saying: i % 2 ? 'character' : undefined,
+            })),
+            { role: 'user', data: 'Remember the shared scene?', time: Date.now(), chatId: 'recent-user' },
+        ]
+        recorded.images['shared-image'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-shared-image'), width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        let lookups = 0
+        vi.mocked(fetch).mockImplementation(async url => {
+            const version = versionResponse(url); if (version) return version
+            if (url !== '/api/image-observations') throw Error('Unexpected request')
+            lookups++
+            return new Response(JSON.stringify({ observation: 'Observation for shared-image', cached: true }))
+        })
+        recorded.handler = async () => ({ type: 'success', result: 'Summary of the shared scene.', model: 'deepseek-ai/DeepSeek-V3.2' })
+        expect(await sendChat()).toBe(true)
+        expect(lookups).toBe(1)
+        expect(JSON.stringify(recorded.requests)).toContain('Observation for shared-image')
+    })
+
+    it('keeps adaptive out-of-window image lookups skipped unless Hypa is summarizing them', async () => {
+        const db = getDatabase(), chat = db.characters[0].chats[0]
+        db.adaptiveContext = true
+        chat.message = [
+            ...Array.from({length: 36}, (_, i) => ({
+                role: (i % 2 ? 'char' : 'user') as 'char' | 'user',
+                chatId: 'old-' + i,
+                data: i === 0 ? 'Old scene {{inlayed::adaptive-skipped-image}}' : 'Earlier turn ' + i,
+                time: Date.now() - 86400_000 + i * 1000,
+                saying: i % 2 ? 'character' : undefined,
+            })),
+            { role: 'user', data: 'look {{inlay::adaptive-kept-image}}', time: Date.now(), chatId: 'adaptive-recent' },
+        ]
+        recorded.images['adaptive-skipped-image'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-adaptive-skipped'), width: 1, height: 1 }
+        recorded.images['adaptive-kept-image'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-adaptive-kept'), width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        const lookedUp: string[] = []
+        vi.mocked(fetch).mockImplementation(async (url, init) => {
+            const version = versionResponse(url); if (version) return version
+            if (url !== '/api/image-observations') throw Error('Unexpected request')
+            const image = JSON.parse(String(init.body)).data
+            const id = ['adaptive-skipped-image', 'adaptive-kept-image'].find(id => recorded.images[id].data === image)
+            expect(id).toBeDefined()
+            lookedUp.push(id!)
+            return new Response(JSON.stringify({ observation: 'Observation for ' + id, cached: true }))
+        })
+        expect(await sendChat()).toBe(true)
+        expect(lookedUp).toEqual(['adaptive-kept-image'])
+    })
+
+    it('surfaces a failed lookup for an older image that Hypa needs to summarize', async () => {
+        const { db, chat } = enableHypaMemory()
+        db.maxContext = 560
+        db.maxResponse = 32
+        chat.message = [
+            { role: 'user', data: 'Broken archive {{inlayed::broken-old-image}}', time: Date.now() - 86400_000, chatId: 'broken-old' },
+            { role: 'char', data: 'Saved that archive photo. ' + 'padding '.repeat(120), time: Date.now() - 86399_000, chatId: 'old-char', saying: 'character' },
+            { role: 'user', data: 'Older filler ' + 'padding '.repeat(120), time: Date.now() - 86398_000, chatId: 'old-fill-user' },
+            { role: 'char', data: 'Noted the filler. ' + 'padding '.repeat(120), time: Date.now() - 86397_000, chatId: 'old-fill-char', saying: 'character' },
+            { role: 'user', data: 'What happened after that?', time: Date.now() - 1000, chatId: 'recent-user' },
+        ]
+        recorded.images['broken-old-image'] = { type: 'image', data: 'data:image/gif;base64,fixture', width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        vi.mocked(fetch).mockImplementation(async url => versionResponse(url) ?? new Response(JSON.stringify({ code: 'INVALID_IMAGE', imageReason: 'unsupported-format-or-data-uri' }), { status: 400 }))
+        await expect(sendChat()).rejects.toMatchObject({ message: expect.stringContaining('earlier message') })
+        expect(recorded.requests.filter(request => request.mode === 'model')).toHaveLength(0)
+    })
+
+    it('includes a deferred image description when adaptive context excerpts an older matching message', async () => {
+        const db = getDatabase(), chat = db.characters[0].chats[0]
+        db.adaptiveContext = true
+        db.inspectContext = true
+        chat.message = [
+            { role: 'user', data: 'The juniper greenhouse key is under the third pot. {{inlayed::excerpt-image}}', time: Date.now() - 86400_000, chatId: 'excerpt-old' },
+            ...Array.from({ length: 34 }, (_, i) => ({
+                role: (i % 2 ? 'char' : 'user') as 'char' | 'user',
+                chatId: 'later-' + i,
+                data: 'Unrelated later turn ' + i,
+                time: Date.now() - 3600_000 + i * 1000,
+                saying: i % 2 ? 'character' : undefined,
+            })),
+            { role: 'user', data: 'Remember where we left the juniper greenhouse key earlier?', time: Date.now(), chatId: 'excerpt-now' },
+        ]
+        recorded.images['excerpt-image'] = { type: 'image', data: 'data:image/png;base64,' + btoa('synthetic-excerpt-image'), width: 1, height: 1 }
+        vi.spyOn(forageStorage, 'createAuth').mockResolvedValue('synthetic-auth')
+        const lookedUp: string[] = []
+        vi.mocked(fetch).mockImplementation(async url => {
+            const version = versionResponse(url); if (version) return version
+            if (url !== '/api/image-observations') throw Error('Unexpected request')
+            lookedUp.push('excerpt-image')
+            return new Response(JSON.stringify({ observation: 'A clay pot beside a greenhouse door.', cached: true }))
+        })
+        expect(await sendChat()).toBe(true)
+        expect(get(requestDiagnostics).get('chat')?.context?.excerpt).toBeGreaterThanOrEqual(0)
+        expect(lookedUp).toEqual(['excerpt-image'])
+        expect(JSON.stringify(recorded.requests.at(-1))).toContain('A clay pot beside a greenhouse door.')
+        expect(JSON.stringify(recorded.requests.at(-1))).toContain('Earlier user message:')
+    })
+
     it('keeps a chat-scoped progress indicator active only while observing an image', async () => {
         const chat = getDatabase().characters[0].chats[0]
         chat.message.at(-1).data += ' {{inlay::synthetic-image}}'

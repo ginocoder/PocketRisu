@@ -346,7 +346,9 @@ async function sendChat(chatProcessIndex = -1,arg:{
         pendingImageObservations.set(target, [...(pendingImageObservations.get(target) ?? []), ...extra])
         pendingImageObservations.delete(source)
     }
-    const observationText = async (pending: PendingImageObservation) => {
+    const resolvedObservations = new Map<string, Promise<string>>()
+    const observationKey = (pending: PendingImageObservation) => pending.name + '\0' + pending.data
+    const resolveObservationText = async (pending: PendingImageObservation) => {
         let observation: string | undefined
         try {
             let didWork = false
@@ -370,12 +372,30 @@ async function sendChat(chatProcessIndex = -1,arg:{
         const captionResult = await runImageEmbedding(pending.data)
         return `[${captionResult[0].generated_text}]`
     }
+    const observationText = async (pending: PendingImageObservation) => {
+        const key = observationKey(pending)
+        const cached = resolvedObservations.get(key)
+        if (cached) {
+            diagnose({ type: 'image', reused: true })
+            return cached
+        }
+        const pendingText = resolveObservationText(pending)
+        resolvedObservations.set(key, pendingText)
+        try {
+            return await pendingText
+        } catch (error) {
+            resolvedObservations.delete(key)
+            throw error
+        }
+    }
+    const attachedImageChats = new WeakSet<OpenAIChat>()
     const attachPendingImageObservations = async (chat: OpenAIChat) => {
         const pending = pendingImageObservations.get(chat)
         if (!pending?.length) return
         pendingImageObservations.delete(chat)
         for (const item of pending) chat.content += await observationText(item)
         chat.content = chat.content.trim()
+        attachedImageChats.add(chat)
     }
     // Resumable-send tombstone (pendingSends.ts): registered BEFORE the
     // pipeline so a tab death anywhere in it (translate → memory → request)
@@ -1322,7 +1342,24 @@ async function sendChat(chatProcessIndex = -1,arg:{
         stageTimings.stage2Start = now()
         log("Current chat's hypaV3 Data: ", currentChat.hypaV3Data)
         diagnose({ type: 'stage', stage: 'memory' })
-        const sp = await hypaMemoryV3(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer, adaptive ? recall : undefined)
+        const lastSummaryMemo = [...(currentChat.hypaV3Data?.summaries?.at(-1)?.chatMemos ?? [])].at(-1)
+        const summarizedUntil = lastSummaryMemo ? chats.findIndex(chat => chat.memo === lastSummaryMemo) : -1
+        const prepareHypaChats = async (targets: OpenAIChat[]) => {
+            for (const chat of targets) {
+                if (!hasPendingImageObservations(chat)) continue
+                const previousTokens = await tokenizer.tokenizeChat(chat)
+                await attachPendingImageObservations(chat)
+                currentTokens += await tokenizer.tokenizeChat(chat) - previousTokens
+            }
+        }
+        // Legacy Hypa keeps every unsummarized message that is not folded into a
+        // new summary, so those remaining images belong to summarization or the
+        // surviving window. Adaptive selection happens later and must not fetch
+        // older images unless Hypa actually summarizes or queries them.
+        if (!adaptive) {
+            await prepareHypaChats(chats.filter((chat, index) => index > summarizedUntil))
+        }
+        const sp = await hypaMemoryV3(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer, adaptive ? recall : undefined, prepareHypaChats)
         if(sp.error){
             // Save new summary
             if (sp.memory) {
@@ -1365,12 +1402,42 @@ async function sendChat(chatProcessIndex = -1,arg:{
     diagnose({ type: 'stage', stage: 'assembling' })
     const totalRecords = currentChat.hypaV3Data?.summaries?.length ?? 0
     if (adaptive) {
+        const refreshTurnTokens = async (chat: OpenAIChat) => {
+            const turn = turns.find(item => item.chat === chat)
+            if (!turn) return
+            turn.tokens = adaptive && chat.thoughts?.length ? await count(chat) : await tokenizer.tokenizeChat(chat)
+        }
+        const currentTurn = requiredStart(turns)
+        // The outstanding turn is always kept. Attach its images before ranking
+        // so image-only or image-plus-text current messages can match memory.
+        for (const turn of turns.slice(Math.max(0, currentTurn - 2))) {
+            if (!hasPendingImageObservations(turn.chat)) continue
+            await attachPendingImageObservations(turn.chat)
+            await refreshTurnTokens(turn.chat)
+        }
+        for (const turn of turns) {
+            if (attachedImageChats.has(turn.chat)) await refreshTurnTokens(turn.chat)
+        }
         const plan = await selectContext({
             turns, available, signals: recall, totalRecords, count,
             topic: arg.initiation?.intent?.topic || arg.initiation?.reason,
             memoryLimit: activePreset ? Math.floor(maxContextTokens * activePreset.settings.memoryTokensRatio) : 512,
         })
         selection = plan.selection
+        if (selection.excerpt !== undefined) {
+            const excerptTurn = turns[selection.excerpt]
+            if (excerptTurn && hasPendingImageObservations(excerptTurn.chat)) {
+                const previousQuote = 'Earlier ' + excerptTurn.chat.role + ' message: ' + excerptTurn.chat.content
+                await attachPendingImageObservations(excerptTurn.chat)
+                await refreshTurnTokens(excerptTurn.chat)
+                if (plan.memory) {
+                    plan.memory.content = plan.memory.content.replace(
+                        previousQuote,
+                        'Earlier ' + excerptTurn.chat.role + ' message: ' + excerptTurn.chat.content,
+                    )
+                }
+            }
+        }
         chats = [...(promptTemplate ? [] : examples)]
         if (plan.memory) chats.push(plan.memory)
         if (selection.start === 0) chats.push(...prefix)
