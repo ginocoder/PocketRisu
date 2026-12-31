@@ -85,6 +85,8 @@ export interface HypaV3Result {
     memory?: SerializableHypaV3Data;
 }
 
+export type HypaV3ChatPreparer = (chats: OpenAIChat[]) => Promise<void>;
+
 
 export function createHypaV3(runtime: HypaV3Runtime) {
     const { HypaProcesser, similarity, contextHash, getPersistedHypaVector, setPersistedHypaVector, isContextModel, getContextProvider, HypaProcessorV2, parseChatML, getDatabase, getCurrentCharacter, getCurrentChat, requestChatData, resolveChatMaxResponseTokens, resolveClassicModelId, chatCompletion, unloadEngine, hypaV3ProgressStore } = runtime;
@@ -115,13 +117,14 @@ async function hypaMemoryV3(
     room: Chat,
     char: character,
     tokenizer: ChatTokenizer,
-    recall?: RecallSignals
+    recall?: RecallSignals,
+    prepareChats?: HypaV3ChatPreparer
 ): Promise<HypaV3Result> {
     const settings = getCurrentHypaV3Preset().settings;
 
     try {
         const run = settings.useExperimentalImpl ? hypaMemoryV3MainExp : hypaMemoryV3Main;
-        const result = await run(chats, currentTokens, maxContextTokens, room, char, tokenizer, recall);
+        const result = await run(chats, currentTokens, maxContextTokens, room, char, tokenizer, recall, prepareChats);
         if (recall && result.memory && recall.originalCount !== undefined) {
             // Orphan filtering is a read-time view in adaptive mode. Append only
             // ordinary new summaries, even on a partially successful batch.
@@ -165,7 +168,8 @@ async function hypaMemoryV3MainExp(
     room: Chat,
     char: character,
     tokenizer: ChatTokenizer,
-    recall?: RecallSignals
+    recall?: RecallSignals,
+    prepareChats?: HypaV3ChatPreparer
 ): Promise<HypaV3Result> {
     const db = getDatabase();
     const settings = getCurrentHypaV3Preset().settings;
@@ -284,7 +288,10 @@ async function hypaMemoryV3MainExp(
             currentIndex < chats.length - settings.queryChatCount
         ) {
             const chat = chats[currentIndex];
+            const tokensBeforePrepare = prepareChats ? await tokenizer.tokenizeChat(chat) : 0;
+            await prepareChats?.([chat]);
             const chatTokens = await tokenizer.tokenizeChat(chat);
+            if (prepareChats) currentTokens += chatTokens - tokensBeforePrepare;
 
             log(
                 logPrefix,
@@ -662,6 +669,7 @@ async function hypaMemoryV3MainExp(
             });
         }
 
+        await prepareChats?.(chats.slice(-settings.queryChatCount));
         const recentChats = chats
             .slice(-settings.queryChatCount)
             .filter((chat) => chat.content.trim().length > 0);
@@ -958,7 +966,8 @@ async function hypaMemoryV3Main(
     room: Chat,
     char: character,
     tokenizer: ChatTokenizer,
-    recall?: RecallSignals
+    recall?: RecallSignals,
+    prepareChats?: HypaV3ChatPreparer
 ): Promise<HypaV3Result> {
     const db = getDatabase();
     const settings = getCurrentHypaV3Preset().settings;
@@ -1084,7 +1093,10 @@ async function hypaMemoryV3Main(
 
         for (let i = startIdx; i < endIdx; i++) {
             const chat = chats[i];
+            const tokensBeforePrepare = prepareChats ? await tokenizer.tokenizeChat(chat) : 0;
+            await prepareChats?.([chat]);
             const chatTokens = await tokenizer.tokenizeChat(chat);
+            if (prepareChats) currentTokens += chatTokens - tokensBeforePrepare;
 
             log(
                 logPrefix,
@@ -1363,6 +1375,7 @@ async function hypaMemoryV3Main(
             };
         }
 
+        await prepareChats?.(chats.slice(-settings.queryChatCount));
         const recentChats = chats
             .slice(-settings.queryChatCount)
             .filter((chat) => chat.content.trim().length > 0);

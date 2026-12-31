@@ -122,6 +122,45 @@ describe('full ordinary character pipeline with every browser closed', () => {
         expect(result.chat.message.at(-2).data).toBe(original.data)
         expect(result.messages[0].data).toBe('yeah, how did the exam go?')
     })
+    it('includes older image descriptions in headless Hypa V3 summaries without scanning unrelated archived images', async () => {
+        const { options, requests } = runtime(true)
+        options.database.maxContext = 900
+        options.database.maxResponse = 32
+        const chat = options.database.characters[0].chats[0]
+        chat.hypaV3Data = { summaries: [{ text: 'Alex archived an unused mural photo.', chatMemos: ['archived-user', 'archived-char'], isImportant: false }] }
+        const images: Record<string, string> = {
+            'headless-archived-image': 'data:image/png;base64,' + Buffer.from('synthetic-headless-archived').toString('base64'),
+            'headless-summarized-image': 'data:image/png;base64,' + Buffer.from('synthetic-headless-summarized').toString('base64'),
+        }
+        chat.message = [
+            { role: 'user', data: 'Archived mural {{inlayed::headless-archived-image}}', time: options.now() - 90000_000, chatId: 'archived-user' },
+            { role: 'char', data: 'archived reply', time: options.now() - 89999_000, chatId: 'archived-char', saying: 'character' },
+            { role: 'user', data: 'Look at the greenhouse {{inlayed::headless-summarized-image}}', time: options.now() - 86400_000, chatId: 'summarized-user' },
+            { role: 'char', data: 'That greenhouse photo is useful. ' + 'padding '.repeat(200), time: options.now() - 86399_000, chatId: 'summarized-char', saying: 'character' },
+            { role: 'user', data: 'Older filler ' + 'padding '.repeat(200), time: options.now() - 86398_000, chatId: 'fill-user' },
+            { role: 'char', data: 'Noted the filler. ' + 'padding '.repeat(200), time: options.now() - 86397_000, chatId: 'fill-char', saying: 'character' },
+            { role: 'user', data: 'More filler ' + 'padding '.repeat(80), time: options.now() - 86396_000, chatId: 'fill-user-2' },
+            { role: 'char', data: 'Still here. ' + 'padding '.repeat(80), time: options.now() - 86395_000, chatId: 'fill-char-2', saying: 'character' },
+            { role: 'user', data: 'What should we do next?', time: options.now() - 1000, chatId: 'recent-user' },
+        ]
+        options.getInlayAsset = async (id: string) => ({ type: 'image', ext: 'png', name: id, width: 1, height: 1, data: images[id] })
+        const observed: string[] = []
+        options.observeImage = async (data: string) => {
+            const id = Object.keys(images).find(key => images[key] === data)
+            expect(id).toBeDefined()
+            observed.push(id!)
+            return 'Observation for ' + id
+        }
+        options.request = async (arg: any, mode = 'model') => {
+            requests.push({ formated: structuredClone(arg.formated), mode, useStreaming: arg.useStreaming, currentCharId: arg.currentChar?.chaId })
+            return { type: 'success', result: mode === 'memory' ? 'Summary mentions Observation for headless-summarized-image.' : 'REPLY: yeah, how did the exam go?', model: 'deepseek-ai/DeepSeek-V3.2' }
+        }
+        const result = await createHeadlessCharacter(options).generate()
+        expect(observed).toEqual(['headless-summarized-image'])
+        expect(JSON.stringify(requests.filter(request => request.mode === 'memory'))).toContain('Observation for headless-summarized-image')
+        expect(JSON.stringify(requests)).not.toContain('Observation for headless-archived-image')
+        expect(result.chat.hypaV3Data.summaries.some((summary: any) => summary.chatMemos.includes('summarized-user'))).toBe(true)
+    })
     it('observes only in-window images and reuses those cached descriptions on the next headless turn', async () => {
         const { options, requests } = runtime()
         options.database.maxContext = 500

@@ -33,7 +33,7 @@ import { type HypaV3Preset, type HypaV3Settings } from "./hypav3Preset";
 import { getActiveHypaV3Preset } from "./memoryPresets";
 
 import { createHypaV3 } from './hypav3Core';
-export type { SerializableHypaV3Data, SerializableSummary, HypaV3Result } from './hypav3Core';
+export type { SerializableHypaV3Data, SerializableSummary, HypaV3Result, HypaV3ChatPreparer } from './hypav3Core';
 
 let browserHypaV3: ReturnType<typeof createHypaV3>;
 function browserRuntime() {
